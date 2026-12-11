@@ -122,8 +122,9 @@ export default function MapView({ visible = true }) {
       worldCopyJump
     >
       <TileLayer
-        url="https://cartodb-basemaps-a.global.ssl.fastly.net/dark_all/{z}/{x}/{y}.png"
-        attribution='&copy; OpenStreetMap &copy; CARTO'
+        url="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"
+        attribution='Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors'
+        maxNativeZoom={16}
         tileSize={256}
         detectRetina={false}
         keepBuffer={2}
@@ -141,6 +142,11 @@ export default function MapView({ visible = true }) {
             setTimeout(() => { img.src = ''; img.src = src; }, 500 * (tries + 1));
           },
         }}
+      />
+      <TileLayer
+        url="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}"
+        maxNativeZoom={16}
+        maxZoom={19}
       />
 
       {/* Dark mask over everything outside the playable zone. Keyed so it

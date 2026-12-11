@@ -4,8 +4,9 @@ import "leaflet/dist/leaflet.css";
 import type { LngLat, Objective, SeekerRouteView } from "@shared/types";
 import { hiderColor } from "../format";
 
-const DARK_TILES = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
-const ATTRIB = "&copy; OpenStreetMap contributors &copy; CARTO";
+const DARK_TILES = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}";
+const DARK_LABELS = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}";
+const ATTRIB = "Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors";
 
 type AdminProps = {
   mode: "admin";
@@ -34,7 +35,8 @@ export function GameMap(props: Props) {
     if (!ref.current) return;
     const map = L.map(ref.current, { zoomControl: false });
     mapRef.current = map;
-    L.tileLayer(DARK_TILES, { attribution: ATTRIB, maxZoom: 19 }).addTo(map);
+    L.tileLayer(DARK_TILES, { attribution: ATTRIB, maxZoom: 19, maxNativeZoom: 16 }).addTo(map);
+    L.tileLayer(DARK_LABELS, { maxZoom: 19, maxNativeZoom: 16 }).addTo(map);
     return () => {
       map.remove();
       mapRef.current = null;
