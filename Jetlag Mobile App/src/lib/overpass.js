@@ -9,7 +9,7 @@
 import * as turf from '@turf/turf';
 import osmtogeojson from 'osmtogeojson';
 import { idbGet, idbSet, idbClear } from './idbCache.js';
-import { fetchFeaturePreloaded } from './preload.js';
+import { fetchFeaturePreloaded, preloadCovers } from './preload.js';
 
 const ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
@@ -206,19 +206,18 @@ async function fetchFeatureUncached(key, bbox, { adminLevel = 6, max = 6000 } = 
 // the seeker where the data came from.
 const _cache = new Map();
 
+const _bypassPreload = new Set();
+
 function cacheKey(key, bbox, adminLevel) {
   const r = bbox.map((v) => v.toFixed(3)).join(',');
   return `${key}|${r}|${adminLevel ?? ''}`;
 }
 
 export async function fetchFeature(key, bbox, opts = {}) {
-  // Tier 0: preloaded bundle (instant, offline, authoritative for the bundled
-  // countries). If a preload file exists for this feature, use it and skip the
-  // cache/network entirely. The caller clips to the current zone locally.
-  try {
+  if (!_bypassPreload.has(key) && await preloadCovers(opts.countryCodes)) {
     const pre = await fetchFeaturePreloaded(key, opts.adminLevel, FEATURES[key]?.geom);
-    if (pre && pre.fc?.features?.length > 0) return pre;
-  } catch { /* fall through to cache/network */ }
+    if (pre?.fc?.features?.length) return pre;
+  }
 
   const ck = cacheKey(key, bbox, opts.adminLevel);
 
@@ -255,6 +254,7 @@ export function clearFeatureCache() {
   return idbClear(''); // returns a promise; callers may ignore
 }
 export function invalidateFeature(key) {
+  _bypassPreload.add(key);
   for (const k of _cache.keys()) if (k.startsWith(key + '|')) _cache.delete(k);
   return idbClear(key + '|');
 }
@@ -263,12 +263,6 @@ export function invalidateFeature(key) {
 export { idbList } from './idbCache.js';
 
 // ---- helpers for Category 5 (points only) ----
-export function clipPointsToZone(pointsFC, zone) {
-  if (!zone) return pointsFC;
-  return turf.featureCollection(pointsFC.features.filter((p) => {
-    try { return turf.booleanPointInPolygon(p, zone); } catch { return true; }
-  }));
-}
 export function pointsWithinRadius(pointsFC, origin, radiusMeters) {
   const o = turf.point([origin.lng, origin.lat]);
   return turf.featureCollection(pointsFC.features.filter(

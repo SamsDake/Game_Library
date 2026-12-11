@@ -2,7 +2,8 @@
 import { useState, useEffect, useRef } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { PushNotifications } from '@capacitor/push-notifications';
-import { useGameStore } from './lib/store.js';
+import { recomputeZone, useGameStore } from './lib/store.js';
+import { connectGame } from '../../shared/sync-client.mjs';
 import { MAX_HAND } from './lib/data.js';
 import { HiderPanel } from './components/HiderPanel.jsx';
 import { SeekerPanel } from './components/SeekerPanel.jsx';
@@ -219,12 +220,20 @@ export default function App() {
           return;
         }
         const reg = await navigator.serviceWorker.ready;
-        const existing = await reg.pushManager.getSubscription();
+        const { publicKey } = await fetch(`${SERVER_URL}/vapid-public-key`).then(r => r.json());
+        const applicationServerKey = urlBase64ToUint8Array(publicKey);
+        let existing = await reg.pushManager.getSubscription();
+        if (existing?.options?.applicationServerKey) {
+          const subscribedKey = new Uint8Array(existing.options.applicationServerKey);
+          if (subscribedKey.length !== applicationServerKey.length ||
+              subscribedKey.some((byte, index) => byte !== applicationServerKey[index])) {
+            await existing.unsubscribe();
+            existing = null;
+          }
+        }
         const sub = existing || await reg.pushManager.subscribe({
           userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(
-            await fetch(`${SERVER_URL}/vapid-public-key`).then(r => r.json()).then(d => d.publicKey)
-          ),
+          applicationServerKey,
         });
         await fetch(`${SERVER_URL}/push-subscribe`, {
           method: 'POST',
@@ -258,62 +267,52 @@ export default function App() {
 
   // ── Backend sync ──────────────────────────────────────────────────────────
   const WS_URL = import.meta.env.VITE_WS_URL || defaultWsUrl();
-  const wsRef = useRef(null);
-  // Last state object applied from the server. syncApply stores it by
-  // reference, so identity comparison in the broadcast effect below skips the
-  // echo without dropping a local update that lands in the same commit.
+  const syncRef = useRef(null);
   const lastRemoteStateRef = useRef(null);
-  const remoteApplying = useRef(false); // only for remote resets (new state object is unknowable here)
   const storeActionsRef = useRef(store.actions);
   storeActionsRef.current = store.actions;
-  const storeStateRef = useRef(store.state);
-  storeStateRef.current = store.state;
   const [syncConnected, setSyncConnected] = useState(false);
+  const [syncError, setSyncError] = useState('');
 
   useEffect(() => {
-    if (!WS_URL) return;
-    let reconnectTimer;
-    let disposed = false;
-    function connect() {
-      const socket = new WebSocket(WS_URL);
-      wsRef.current = socket;
-      socket.onopen = () => {
-        setSyncConnected(true);
-        // Ask server for current state; it replies with 'state' or 'empty'
-        socket.send(JSON.stringify({ type: 'hello' }));
-      };
-      socket.onclose = () => {
-        setSyncConnected(false);
-        wsRef.current = null;
-        if (!disposed) reconnectTimer = setTimeout(connect, 3000);
-      };
-      socket.onerror = () => { /* close handler reconnects */ };
-      socket.onmessage = (e) => {
-        try {
-          const msg = JSON.parse(e.data);
-          if (msg.type === 'state') {
-            lastRemoteStateRef.current = msg.state;
-            storeActionsRef.current.syncApply(msg.state);
-          } else if (msg.type === 'empty') {
-            // First client to connect — push our state to establish the session
-            socket.send(JSON.stringify({ type: 'state', state: storeStateRef.current }));
-          } else if (msg.type === 'reset') {
-            remoteApplying.current = true;
-            storeActionsRef.current.reset();
-          }
-        } catch { /* ignore malformed sync messages */ }
-      };
-    }
-    connect();
-    return () => { disposed = true; clearTimeout(reconnectTimer); wsRef.current?.close(); };
+    const outboxKey = 'jetlag_sync_outbox_v1';
+    let pending = [];
+    try {
+      const saved = JSON.parse(localStorage.getItem(outboxKey));
+      if (Array.isArray(saved)) pending = saved;
+    } catch { /* unreadable outbox */ }
+    const persistOutbox = queue => {
+      try { localStorage.setItem(outboxKey, JSON.stringify(queue)); }
+      catch { setSyncError('Pending game changes could not be saved on this device.'); }
+    };
+    const sync = connectGame({
+      url: WS_URL,
+      state: store.state,
+      pending,
+      rules: {
+        guard: 'runId',
+        omit: ['map.currentZone'],
+        objects: ['roles', 'found', 'asked', 'map'],
+        lists: { 'map.cuts': 'id', photos: 'uid', notifications: 'uid', effects: 'uid', questionLog: 'id' },
+        prepend: ['notifications', 'effects', 'questionLog'],
+      },
+      normalize: state => ({ ...state, map: recomputeZone(state.map) }),
+      onStatus: status => setSyncConnected(status === 'connected'),
+      onState: (state, queue, error) => {
+        persistOutbox(queue);
+        if (error) setSyncError(error);
+        lastRemoteStateRef.current = state;
+        storeActionsRef.current.syncApply(state);
+      },
+    });
+    syncRef.current = { sync, persistOutbox };
+    return () => sync.close();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (remoteApplying.current) { remoteApplying.current = false; return; }
     if (store.state === lastRemoteStateRef.current) return;
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'state', state: store.state }));
-    }
+    const connection = syncRef.current;
+    if (connection) connection.persistOutbox(connection.sync.update(store.state));
   }, [store.state]);
 
   // ── Kick all devices ──────────────────────────────────────────────────────
@@ -350,6 +349,7 @@ export default function App() {
           }}
         />
       )}
+      {syncError && <button className="admin-text-btn" role="status" onClick={() => setSyncError('')}>{syncError}</button>}
       <PhonePanel phone={device} store={store} openAdmin={() => setAdminOpen(true)} />
       <AdminOverlay
         open={adminOpen}

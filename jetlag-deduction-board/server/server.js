@@ -11,6 +11,7 @@ const http = require('http');
 const { WebSocketServer } = require('ws');
 const fs = require('fs');
 const path = require('path');
+const { readRecord, commitUpdate } = require('../../shared/sync-state.mjs');
 
 const PORT = process.env.PORT || 3001;
 const STATE_DIR = path.join(__dirname, 'state');
@@ -32,25 +33,14 @@ const wss = new WebSocketServer({ server });
 // rooms: Map<roomId, { clients: Set<ws>, state: object|null }>
 const rooms = new Map();
 
-function loadRoomState(roomId) {
-  const file = path.join(STATE_DIR, `${roomId}.json`);
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function saveRoomState(roomId, state) {
-  const file = path.join(STATE_DIR, `${roomId}.json`);
-  fs.writeFile(file, JSON.stringify(state), (err) => {
-    if (err) console.error(`[room ${roomId}] save failed:`, err.message);
-  });
+function isBoard(state) {
+  return Array.isArray(state?.selectedIds) && Array.isArray(state.clues);
 }
 
 function getRoom(roomId) {
   if (!rooms.has(roomId)) {
-    rooms.set(roomId, { clients: new Set(), state: loadRoomState(roomId) });
+    const file = path.join(STATE_DIR, `${roomId}.json`);
+    rooms.set(roomId, { clients: new Set(), file, record: readRecord(fs, file, isBoard) });
   }
   return rooms.get(roomId);
 }
@@ -67,35 +57,32 @@ wss.on('connection', (ws, req) => {
   room.clients.add(ws);
   console.log(`[room ${roomId}] client connected (${room.clients.size} total)`);
 
-  // Send current persisted state immediately so the joining phone catches up.
-  if (room.state) {
-    ws.send(JSON.stringify({ type: 'state', data: room.state }));
-  } else {
-    ws.send(JSON.stringify({ type: 'empty' }));
-  }
+  const send = (client, ack, error, retry) => {
+    if (client.readyState === 1) client.send(JSON.stringify({
+      type: 'snapshot', state: room.record.state, ack, error, retry,
+    }));
+  };
 
-  ws.on('message', (raw) => {
-    let msg;
-    try { msg = JSON.parse(raw); } catch { return; }
-
-    if (msg.type === 'state' && msg.data && typeof msg.data === 'object') {
-      room.state = msg.data;
-      saveRoomState(roomId, msg.data);
-
-      // Broadcast to every OTHER client in the room.
-      let fanned = 0;
-      for (const client of room.clients) {
-        if (client !== ws && client.readyState === 1 /* OPEN */) {
-          client.send(JSON.stringify({ type: 'state', data: msg.data }));
-          fanned++;
-        }
+  ws.on('message', raw => {
+    let message;
+    try { message = JSON.parse(raw); } catch { return; }
+    if (message?.type === 'hello') {
+      send(ws);
+    } else if (message?.type === 'update') {
+      try {
+        room.record = commitUpdate(fs, room.file, room.record, message, isBoard);
+        for (const client of room.clients) send(client, client === ws ? message.id : undefined);
+      } catch (error) {
+        console.warn(`[room ${roomId}] update failed:`, error.message);
+        const retry = !!error.code;
+        send(ws, retry ? undefined : message.id, 'Could not save this board edit.', retry);
       }
-      if (fanned) console.log(`[room ${roomId}] state fanned out to ${fanned} client(s)`);
     }
   });
 
   ws.on('close', () => {
     room.clients.delete(ws);
+    if (!room.clients.size) rooms.delete(roomId);
     console.log(`[room ${roomId}] client disconnected (${room.clients.size} remaining)`);
   });
 

@@ -7,3 +7,6 @@ dist
 # are served), so they should not be deployed/committed. Kept locally so a
 # re-run of `npm run preload` can resume instead of re-downloading.
 public/preload/parts/
+
+# Saved rooms written by the sync server at runtime.
+server/state/

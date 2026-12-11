@@ -186,15 +186,22 @@ function handleProof(req: Request, res: Response) {
   io.emit("proof_accepted", { proof, hiderId: playerId });
   const unlocked = hider.alternates?.[hider.objectiveIndex];
   if (unlocked) io.emit("alternate_unlocked", { hiderId: playerId, hiderName: player.name, objectiveIndex: hider.objectiveIndex, objective: unlocked });
-  if (Object.values(game.hiders).every(h => h.caughtAt || h.objectiveIndex >= h.route.length)) finishGame("objectives_complete");
+  finishIfAllHidersDone(game);
   res.json({ ok: true, proof, nextObjectiveIndex: hider.objectiveIndex, allDone: hider.objectiveIndex >= hider.route.length });
 }
 
 io.on("connection", socket => {
   socket.emit("lobby_update", lobbyPayload());
+  // Handlers reply through their second argument. A client that sends something other than an
+  // ack callback there would otherwise make the reply throw and stop the server.
+  socket.use((packet, next) => {
+    if (packet.length > 2 && typeof packet[2] !== "function") packet[2] = noop;
+    next();
+  });
 
   socket.on("join_game", (payload: JoinGamePayload, ack = noop) => {
-    const role = payload.role ?? null;
+    const role = payload?.role ?? null;
+    if (!payload) return ack({ ok: false, error: "invalid_join" });
     if (role && !["HIDE", "SEEK", "ADMIN"].includes(role)) return ack({ ok: false, error: "invalid_role" });
     if (role === "ADMIN" && String(payload.adminPin || "") !== ADMIN_PIN) {
       return ack({ ok: false, error: "invalid_admin_pin" });
@@ -212,8 +219,8 @@ io.on("connection", socket => {
       const previous = state.players[previousPlayerId];
       if (previous) {
         previous.sockets = previous.sockets.filter(socketId => socketId !== socket.id);
-        if (previous.sockets.length) previous.online = true;
-        else delete state.players[previousPlayerId];
+        previous.online = previous.sockets.length > 0;
+        if (!previous.online && !isMatchParticipant(previous.id)) delete state.players[previousPlayerId];
       }
     }
 
@@ -233,24 +240,31 @@ io.on("connection", socket => {
     // terminal behind it. This happens in practice when a device with a stale stored role from a
     // previous session opens the page mid-game. Existing players re-asserting their role (e.g.
     // reconnects) and admin logins are unaffected.
-    if (role && (role === "ADMIN" || existing || state.phase === "lobby")) player.role = role;
+    const authenticatedAdmin = role === "ADMIN" || (existing?.id === socket.data.playerId && socket.data.isAdmin === true);
+    if (!isMatchParticipant(player.id)) {
+      if (authenticatedAdmin) player.role = "ADMIN";
+      else if (player.role === "ADMIN") player.role = null;
+      else if (role && state.phase === "lobby") player.role = role;
+    }
     player.online = true;
     player.sockets = Array.from(new Set([...(player.sockets || []), socket.id]));
     state.players[player.id] = player;
     socket.data.playerId = player.id;
-    socket.data.isAdmin = player.role === "ADMIN";
-    if (player.role === "ADMIN") socket.join("admins");
+    socket.data.isAdmin = authenticatedAdmin;
+    if (authenticatedAdmin) socket.join("admins");
+    else socket.leave("admins");
 
     saveState();
     broadcastLobby();
-    ack({ ok: true, playerId: player.id, playerSecret: player.secret, role: player.role });
+    ack({ ok: true, playerId: player.id, playerSecret: player.secret, role: player.role, isAdmin: authenticatedAdmin });
+    if (state.game?.endReason && state.phase === "ended") socket.emit("game_over", gameOverPayload(state.game, state.game.endReason));
   });
 
   socket.on("select_role", (payload: SelectRolePayload, ack = noop) => {
     const player = state.players[socket.data.playerId];
     if (!player) return ack({ ok: false, error: "not_joined" });
     if (state.phase !== "lobby") return ack({ ok: false, error: "game_in_progress" });
-    if (!["HIDE", "SEEK"].includes(payload.role)) return ack({ ok: false, error: "invalid_role" });
+    if (!["HIDE", "SEEK"].includes(payload?.role)) return ack({ ok: false, error: "invalid_role" });
     player.role = payload.role;
     player.ready = false;
     saveState();
@@ -262,7 +276,7 @@ io.on("connection", socket => {
     const player = state.players[socket.data.playerId];
     if (!player) return ack({ ok: false, error: "not_joined" });
     if (!player.role || player.role === "ADMIN") return ack({ ok: false, error: "role_required" });
-    player.ready = !!payload.ready;
+    player.ready = !!payload?.ready;
     saveState();
     broadcastLobby();
     ack({ ok: true });
@@ -274,7 +288,7 @@ io.on("connection", socket => {
     // hand back a valid identity whose terminal can never render.
     const game = state.game;
     if (state.phase !== "active" || !game) return ack({ ok: false, error: "game_not_active" });
-    const target = state.players[payload.playerId];
+    const target = state.players[payload?.playerId];
     if (!target) return ack({ ok: false, error: "player_not_found" });
     if (!playerHasLiveTerminal(target)) return ack({ ok: false, error: "no_terminal" });
 
@@ -296,6 +310,7 @@ io.on("connection", socket => {
     target.sockets = Array.from(new Set([...(target.sockets || []), socket.id]));
     socket.data.playerId = target.id;
     socket.data.isAdmin = false;
+    socket.leave("admins");
 
     // Ship the current terminal state in the ack so the claiming client can render immediately,
     // instead of sitting on the Lobby until the next gameTick happens to deliver a status event.
@@ -407,7 +422,8 @@ io.on("connection", socket => {
     }
     saveState();
     io.emit("player_caught", { playerId, name: player.name, becameSeeker });
-    if (Object.values(game.hiders).every(h => h.caughtAt)) finishGame("caught");
+    broadcastLobby();
+    finishIfAllHidersDone(game);
     ack({ ok: true });
   });
 
@@ -427,8 +443,7 @@ io.on("connection", socket => {
     state.game = null;
     removeOfflinePlayers(true);
     for (const player of Object.values(state.players)) {
-      if (player.role === "ADMIN") continue;
-      player.role = null;
+      player.role = player.sockets.some(id => io.sockets.sockets.get(id)?.data.isAdmin) ? "ADMIN" : null;
       player.ready = false;
     }
     saveState();
@@ -589,14 +604,24 @@ function finishGame(endReason: "caught" | "time_up" | "admin_ended" | "objective
   game.endedAt = Date.now();
   game.endReason = endReason;
   state.phase = "ended";
+  saveState();
+  broadcastLobby();
+  io.emit("game_over", gameOverPayload(game, endReason));
+}
+
+function finishIfAllHidersDone(game: GameState) {
+  const hiders = Object.values(game.hiders);
+  if (hiders.every(h => h.caughtAt)) finishGame("caught");
+  else if (hiders.every(h => h.caughtAt || h.objectiveIndex >= h.route.length)) finishGame("objectives_complete");
+}
+
+function gameOverPayload(game: GameState, endReason: NonNullable<GameState["endReason"]>) {
   const stats = {
     hiders: Object.values(game.hiders).map(h => ({ playerId: h.playerId, name: h.name, objectivesCompleted: h.objectiveIndex, totalObjectives: h.route.length, caughtAt: h.caughtAt })),
     totalObjectives: game.config.objectiveCount,
     elapsedSeconds: Math.max(0, Math.round(((game.endedAt || Date.now()) - (game.startedAt || game.endedAt || Date.now())) / 1000))
   };
-  saveState();
-  broadcastLobby();
-  io.emit("game_over", { endReason, stats, gallery: game.allProofs });
+  return { endReason, stats, gallery: game.allProofs };
 }
 
 function lobbyPayload() {
@@ -637,10 +662,15 @@ function playerHasLiveTerminal(player: PlayerInternal): boolean {
   return !!hider && !hider.caughtAt;
 }
 
+function isMatchParticipant(playerId: string) {
+  const game = state.game;
+  return !!game && game.phase !== "ended" && (!!game.hiders[playerId] || game.seekerIds.includes(playerId));
+}
+
 function removeOfflinePlayers(includeAdmins = false) {
   let removed = 0;
   for (const player of Object.values(state.players)) {
-    if (player.role === "ADMIN" && !includeAdmins) continue;
+    if (isMatchParticipant(player.id) || (player.role === "ADMIN" && !includeAdmins)) continue;
     const liveSockets = player.sockets.filter(socketId => io.sockets.sockets.has(socketId));
     if (liveSockets.length > 0) continue;
     delete state.players[player.id];

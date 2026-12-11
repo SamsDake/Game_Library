@@ -18,9 +18,9 @@ import { useState } from 'react';
 import {
   circle, bisectorHalfPlane, multiBuffer, multiBufferLines, voronoiCell,
   lineCatchment, nearestLineGroup, containingPolygon, linesFromPolygons,
-  mainCluster, nearest, distanceKm, bboxOf, pt,
+  mainCluster, nearest, distanceKm, queryBounds, pt,
 } from '../lib/geometry.js';
-import { fetchFeature, clipPointsToZone, pointsWithinRadius, FEATURES, ADMIN_LEVELS, invalidateFeature } from '../lib/overpass.js';
+import { fetchFeature, pointsWithinRadius, FEATURES, ADMIN_LEVELS, invalidateFeature } from '../lib/overpass.js';
 import { countryId } from '../lib/useCountries.js';
 import { elevationConstraint } from '../lib/elevation.js';
 import { Icon, Btn, CoordEntry } from './ui.jsx';
@@ -51,7 +51,8 @@ const CAT_MODE = { measuring: 'relative', matching: 'nearest', tentacles: 'targe
 export function DeductionConsole({ state, actions, countries, mapMode, setMapMode, pending, setPending, status, setStatus }) {
   const seeker = state.map.pin;
   const setSeeker = actions.mapSetPin;
-  const currentZone = state.map.currentZone || state.map.baseZone;
+  const currentZone = state.map.currentZone;
+  const countryCodes = state.map.selectedCountryIds.map(id => /^[A-Z]{2}$/.test(id) ? id : id === 'France' ? 'FR' : null);
   const baseZone = state.map.baseZone;
   const selectedIds = state.map.selectedCountryIds;
   const addClue = actions.mapAddClue;
@@ -143,8 +144,8 @@ export function DeductionConsole({ state, actions, countries, mapMode, setMapMod
       return { geom: 'line', fc: linesFromPolygons(feats), complete: true, cached: false };
     }
     if (forceRefresh) invalidateFeature(feature);
-    const fetchBbox = bboxOf(baseZone || currentZone);
-    return fetchFeature(feature, fetchBbox, { adminLevel });
+    const fetchBbox = queryBounds(baseZone || currentZone, seeker);
+    return fetchFeature(feature, fetchBbox, { adminLevel, countryCodes });
   }
 
   function dataNote(res) {
@@ -159,7 +160,7 @@ export function DeductionConsole({ state, actions, countries, mapMode, setMapMod
     const others = ADMIN_LEVELS.filter((a) => a.level !== adminLevel);
     for (const a of others) {
       try {
-        const r = await fetchFeature('admin', bboxOf(baseZone || currentZone), { adminLevel: a.level });
+        const r = await fetchFeature('admin', queryBounds(baseZone || currentZone, seeker), { adminLevel: a.level, countryCodes });
         if (r?.fc?.features?.length) {
           const hit = containingPolygon(r.fc, seekerPt);
           if (hit) return ` Try “${a.label}” — the seeker is in “${hit.properties?.name}” there.`;
@@ -190,10 +191,8 @@ export function DeductionConsole({ state, actions, countries, mapMode, setMapMod
         constraint = lineCatchment(fc, seekerPt, currentZone);
         detail = nearestLineGroup(seekerPt, fc).group || '';
       } else {
-        const clip = clipPointsToZone(fc, currentZone);
-        if (!clip.features.length) return setStatus('No such features in the zone.');
-        const near = nearest(seekerPt, clip);
-        constraint = voronoiCell(clip, near, currentZone);
+        const near = nearest(seekerPt, fc);
+        constraint = voronoiCell(fc, near, currentZone);
         detail = near.properties?.name || '';
       }
       if (!constraint) return setStatus('Could not build a catchment area.');
@@ -235,11 +234,9 @@ export function DeductionConsole({ state, actions, countries, mapMode, setMapMod
         if (ds == null) return setStatus('Could not measure distance to a line.');
         buffers = multiBufferLines(fc, ds);
       } else {
-        const clip = clipPointsToZone(fc, currentZone);
-        if (!clip.features.length) return setStatus('No such features in the zone.');
-        const near = nearest(seekerPt, clip);
+        const near = nearest(seekerPt, fc);
         ds = distanceKm(seekerPt, near);
-        buffers = multiBuffer(clip, ds);
+        buffers = multiBuffer(fc, ds);
       }
       if (!buffers) return setStatus('Could not build buffer zones.');
 

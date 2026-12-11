@@ -6,12 +6,12 @@ import MapView from './components/MapView';
 import CountrySelect from './components/CountrySelect';
 import QuestionPanel from './components/QuestionPanel';
 import ClueTimeline from './components/ClueTimeline';
-import { initSync, disconnect, syncEnabled } from './lib/sync';
+import { syncEnabled } from './lib/sync';
 
 // Read room ID from URL hash (#room=XXXX). If absent, generate one and write
 // it into the hash so it can be shared with the second phone via copy-paste.
 function getRoomId() {
-  const m = window.location.hash.match(/[#&]room=([a-zA-Z0-9_-]+)/);
+  const m = window.location.hash.match(/[#&]room=([a-zA-Z0-9_-]{2,32})(?:&|$)/);
   if (m) return m[1];
   const id = Math.random().toString(36).slice(2, 8).toUpperCase();
   window.location.hash = `room=${id}`;
@@ -21,12 +21,13 @@ function getRoomId() {
 const TABS = ['Countries', 'Ask', 'Clues'];
 
 export default function App() {
-  const { setCountries, resetAll, baseArea, currentArea, applyRemoteState } = useStore();
+  const { setCountries, resetAll, baseArea, currentArea, openRoom, closeRoom } = useStore();
   const [tab, setTab] = useState('Countries');
   const [open, setOpen] = useState(true); // sidebar on mobile
   const [isDesktop, setIsDesktop] = useState(
     typeof window !== 'undefined' ? window.matchMedia('(min-width: 768px)').matches : true
   );
+  const [roomReady, setRoomReady] = useState(false);
   const [syncStatus, setSyncStatus] = useState('disconnected');
   const [roomId] = useState(getRoomId);
 
@@ -38,17 +39,27 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
+    void openRoom(roomId, setSyncStatus, controller.signal)
+      .then(() => { if (!controller.signal.aborted) setRoomReady(true); });
+    return () => { controller.abort(); closeRoom(); };
+  }, [roomId, openRoom, closeRoom]);
+
+  useEffect(() => {
     loadCountries()
       .then(setCountries)
-      .catch((e) => console.error(e));
+      .catch(() => useStore.getState().setStatus('Could not load the country boundaries.'));
   }, [setCountries]);
 
   useEffect(() => {
-    if (syncEnabled()) {
-      initSync(roomId, applyRemoteState, setSyncStatus);
-      return disconnect;
-    }
-  }, [roomId, applyRemoteState]);
+    const switchRoom = () => {
+      if (getRoomId() !== roomId) window.location.reload();
+    };
+    window.addEventListener('hashchange', switchRoom);
+    return () => window.removeEventListener('hashchange', switchRoom);
+  }, [roomId]);
+
+  if (!roomReady) return <div role="status">Loading board…</div>;
 
   const pct = baseArea ? Math.round((currentArea / baseArea) * 100) : 0;
 

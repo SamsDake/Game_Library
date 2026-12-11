@@ -31,7 +31,7 @@ That's the whole lobby — it just navigates. Everything else lives in the three
 
 A real-world, proof-based hide and seek companion. One **Admin** device sets up and
 starts the match; **Hiders** race through a sequence of real-world objectives (sourced
-from OpenStreetMap via Overpass) and submit a photo + GPS proof at each one; **Seekers**
+from OpenStreetMap via Overpass) and submit a photo proof at each one; **Seekers**
 watch the shared route and objective progress live and chase the hiders down in person.
 The server is authoritative and pushes live state over a websocket (Socket.IO). Objectives
 are only ever real places — the game will refuse to start rather than invent fake ones.
@@ -48,8 +48,7 @@ The app remembers you across reloads using `localStorage`:
   silently rejoins as the same player. (Admins are **not** auto-rejoined — there is no
   stored PIN — so an admin who refreshes must re-enter the PIN.)
 
-There's no stored GPS fix — location is only ever read once, at the moment you submit a
-proof photo, never tracked continuously in the background.
+Location is optional. Tap **Update Location** on the Hider Terminal to show your position on its map.
 
 ### 1.2 The Lobby screen (joining)
 1. Type your **name** — you're visible in the roster as soon as you join, before picking
@@ -90,11 +89,8 @@ Once started, every connected device (admin included) sees the same server-drive
 - **Objective i of n** and the game **timer**.
 - An **objective card**: category, name, and a map pinned at its real coordinates.
 - **Upload Proof Photo**: pick/take a photo, see a preview with **Retake**/**Submit
-  Proof**. Submitting takes a one-shot GPS reading and uploads both — the server rejects
-  the proof if you're not actually within range of the objective. Success unlocks the
-  next objective ("Nice! Next objective unlocked.").
-- Once every objective is done: **"Final objective complete. Survive until the clock
-  runs out!"**
+  Proof**. A successful photo submission unlocks the next objective.
+- Once every objective is done: the terminal waits for the remaining hiders to finish or be caught.
 - **I'VE BEEN CAUGHT** (danger button): a two-tap confirm ("Tap again to confirm").
   Confirming ends your run — you see your own result immediately, even though the rest
   of the match continues for other hiders/seekers until time runs out or every hider is
@@ -114,15 +110,10 @@ per-hider breakdown (objectives reached, caught or not), and a gallery of every
 submitted proof photo. The admin gets a **Play Again** button, which resets everyone
 back to the Lobby.
 
-### 1.8 GPS behaviour (client behaviour)
-- Location is **never tracked continuously** and never sent to the server except as a
-  single reading attached to a proof-photo submission — there's no background GPS, no
-  live seeker tracking of hiders, and no push notifications.
-- The one-shot read uses the device's native location permission (via Capacitor on a
-  packaged app, or the browser's location prompt on the web); grant it when a hider
-  submits their first proof.
+### 1.8 GPS behaviour
 
----
+**Update Location** requests a single fix for the hider's local map. The app does not
+attach this fix to proof photos or track player locations in the background.
 
 # 2. Jetlag Mobile App
 
@@ -385,7 +376,7 @@ questions are instant and don't re-download. Some data is preloaded for common r
 | **Players** | Many: 1 admin + hiders + seekers | Exactly 2 phones (A/B) | 1–2 phones (shared room) |
 | **Roles** | Hide / Seek / Admin | Hider / Seeker (+ admin code) | None |
 | **Admin gate** | Server **Admin PIN** | Code **6789** | — |
-| **Live GPS** | One-shot, only at proof submission | Used for answers/questions | Optional (Use GPS) |
+| **Live GPS** | Optional, on the hider map | Used for answers/questions | Optional (Use GPS) |
 | **Sync** | Socket.IO, server-authoritative | Websocket relay (A↔B) | Websocket rooms (`#room=`) |
 | **Push** | None | Web/native push | None |
 | **Win** | Survive the clock, or last hider caught | Longest time hidden (leaderboard) | — (a tracking tool) |

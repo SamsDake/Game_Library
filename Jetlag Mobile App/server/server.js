@@ -5,6 +5,7 @@ const { WebSocketServer } = require('ws');
 const http = require('http');
 const http2 = require('http2');
 const fs = require('fs');
+const { readRecord, commitUpdate } = require('../../shared/sync-state.mjs');
 const crypto = require('crypto');
 const webpush = require('web-push');
 const { applicationDefault, cert, getApps, initializeApp } = require('firebase-admin/app');
@@ -32,16 +33,24 @@ let apns = null;
 // so it's mutable and persisted to disk — that override then wins on every boot
 // over the env var/hardcoded default, until cleared or changed again.
 const DISCORD_WEBHOOK_FILE = './discord-webhook.json';
-let DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL
-  || 'https://discord.com/api/webhooks/1513567338694447376/OC8ZhE8CzvRedgZ3nxlhY_ODjhE-Nx6gnkne3QrSxhK5SAtUc7TFJkCPUS_VSsLJEgon';
+let DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL || '';
+const WEBHOOK_ADMIN_KEY = process.env.JETLAG_WEBHOOK_ADMIN_KEY || '';
+
+function canManageWebhook(req) {
+  const supplied = Buffer.from(req.headers.authorization || '');
+  const expected = Buffer.from(`Bearer ${WEBHOOK_ADMIN_KEY}`);
+  return WEBHOOK_ADMIN_KEY.length >= 16 && supplied.length === expected.length
+    && crypto.timingSafeEqual(supplied, expected);
+}
+
 if (fs.existsSync(DISCORD_WEBHOOK_FILE)) {
   try {
     const saved = JSON.parse(fs.readFileSync(DISCORD_WEBHOOK_FILE, 'utf8'));
     if (typeof saved.url === 'string') DISCORD_WEBHOOK_URL = saved.url;
   } catch { /* ignore corrupt file, keep the default above */ }
 }
-function saveDiscordWebhook() {
-  try { fs.writeFileSync(DISCORD_WEBHOOK_FILE, JSON.stringify({ url: DISCORD_WEBHOOK_URL })); } catch { /* best-effort persistence */ }
+function saveDiscordWebhook(url) {
+  fs.writeFileSync(DISCORD_WEBHOOK_FILE, JSON.stringify({ url }), { mode: 0o600 });
 }
 // Only accept real Discord webhook URLs — the server does a bare server-side
 // POST to whatever this is set to, so an unchecked URL would be an SSRF hole.
@@ -50,7 +59,22 @@ const DISCORD_HIDERS_MENTION  = '<@&1513568198832951338>';
 const DISCORD_SEEKERS_MENTION = '<@&1513568328612839434>';
 
 // ── State ─────────────────────────────────────────────────────────
-let gameState = null;
+const GAME_STATE_FILE = './game-state.json';
+const phases = ['lobby', 'countdown', 'hunt', 'found', 'leaderboard'];
+const isGame = state => phases.includes(state?.phase) && !!state.roles && !!state.found
+  && Array.isArray(state.hand) && Array.isArray(state.effects) && Array.isArray(state.notifications)
+  && !!state.map && Array.isArray(state.map.cuts);
+let record = readRecord(fs, GAME_STATE_FILE, isGame);
+
+function resolveGame(state, previous) {
+  if (state?.phase === 'hunt' && state.found?.hider && state.found?.seeker) {
+    return { ...state, phase: 'found', huntFrozenAt: Date.now() };
+  }
+  if (previous?.phase === 'found' && previous.huntFrozenAt && state?.phase === 'found') {
+    return { ...state, huntFrozenAt: previous.huntFrozenAt };
+  }
+  return state;
+}
 
 // Push subscriptions persisted to disk so they survive a server restart
 // (systemd restarts/deploys would otherwise wipe them and phones only
@@ -300,7 +324,7 @@ function sendDiscordWebhook(title, text, to) {
 const server = http.createServer((req, res) => {
   // CORS for local dev
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
@@ -310,18 +334,27 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // Admin panel: view/change where Discord notifications get posted.
+  if (req.url === '/discord-webhook' && !canManageWebhook(req)) {
+    res.writeHead(WEBHOOK_ADMIN_KEY.length >= 16 ? 401 : 503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false }));
+    return;
+  }
+
+  // The settings screen only needs to know whether a destination exists.
   if (req.method === 'GET' && req.url === '/discord-webhook') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ url: DISCORD_WEBHOOK_URL }));
+    res.end(JSON.stringify({ configured: !!DISCORD_WEBHOOK_URL }));
     return;
   }
 
   if (req.method === 'POST' && req.url === '/discord-webhook') {
     let body = '';
-    req.on('data', d => { body += d; });
+    req.on('data', chunk => {
+      if (body.length <= 4096) body += chunk;
+    });
     req.on('end', () => {
       try {
+        if (body.length > 4096) throw new Error("Request too large");
         const { url } = JSON.parse(body);
         const trimmed = String(url || '').trim();
         if (trimmed && !DISCORD_WEBHOOK_RE.test(trimmed)) {
@@ -329,8 +362,8 @@ const server = http.createServer((req, res) => {
           res.end(JSON.stringify({ ok: false, error: 'invalid_webhook_url' }));
           return;
         }
+        saveDiscordWebhook(trimmed);
         DISCORD_WEBHOOK_URL = trimmed;
-        saveDiscordWebhook();
         console.log(`[discord] webhook URL ${trimmed ? 'updated' : 'cleared'} via admin panel`);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
@@ -386,33 +419,33 @@ const wss = new WebSocketServer({ server });
 wss.on('connection', (ws) => {
   console.log(`[+] client connected (total: ${wss.clients.size})`);
 
-  ws.on('message', (data) => {
-    try {
-      const msg = JSON.parse(data.toString());
-      if (msg.type === 'hello') {
-        if (gameState) {
-          ws.send(JSON.stringify({ type: 'state', state: gameState }));
-        } else {
-          ws.send(JSON.stringify({ type: 'empty' }));
-        }
-      } else if (msg.type === 'state') {
-        const prev = gameState;
-        gameState = msg.state;
-        diffAndPush(prev, gameState);
-        for (const client of wss.clients) {
-          if (client !== ws && client.readyState === 1) {
-            client.send(JSON.stringify({ type: 'state', state: gameState }));
-          }
-        }
-      } else if (msg.type === 'reset') {
-        gameState = null;
-        for (const client of wss.clients) {
-          if (client !== ws && client.readyState === 1) {
-            client.send(JSON.stringify({ type: 'reset' }));
-          }
-        }
+  const send = (client, ack, error, retry) => {
+    if (client.readyState === 1) client.send(JSON.stringify({
+      type: 'snapshot', state: record.state, ack, error, retry,
+    }));
+  };
+
+  ws.on('message', raw => {
+    let message;
+    try { message = JSON.parse(raw); } catch { return; }
+    if (message?.type === 'hello') {
+      send(ws);
+    } else if (message?.type === 'update') {
+      const previous = record.state;
+      try {
+        record = commitUpdate(fs, GAME_STATE_FILE, record, message, isGame, resolveGame);
+      } catch (error) {
+        console.warn('[sync] update failed:', error.message);
+        const retry = !!error.code;
+        send(ws, retry ? undefined : message.id, 'Could not apply a game update.', retry);
+        return;
       }
-    } catch { /* ignore malformed client messages */ }
+      for (const client of wss.clients) send(client, client === ws ? message.id : undefined);
+      if (previous !== record.state) {
+        try { diffAndPush(previous, record.state); }
+        catch (error) { console.warn('[push] notification failed:', error.message); }
+      }
+    }
   });
 
   ws.on('close', () => console.log(`[-] client disconnected (total: ${wss.clients.size})`));

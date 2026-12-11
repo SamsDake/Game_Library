@@ -9,7 +9,6 @@
 // complete = true. Results are clipped to the current zone by the caller.
 
 let _manifest = null;
-let _manifestTried = false;
 const _fileCache = new Map(); // feature/admin key -> FeatureCollection (in-memory)
 
 // Vite serves /public at the web root; BASE_URL handles a non-root deploy.
@@ -17,13 +16,22 @@ const base = (import.meta.env?.BASE_URL || '/').replace(/\/$/, '');
 const url = (file) => `${base}/preload/${file}`;
 
 export async function getManifest() {
-  if (_manifestTried) return _manifest;
-  _manifestTried = true;
-  try {
-    const res = await fetch(url('manifest.json'), { cache: 'no-cache' });
-    if (res.ok) _manifest = await res.json();
-  } catch { _manifest = null; }
+  if (!_manifest) {
+    _manifest = fetch(url('manifest.json'), { cache: 'no-cache' })
+      .then(response => response.ok ? response.json() : null)
+      .catch(() => null)
+      .then(manifest => {
+        if (!manifest) _manifest = null;
+        return manifest;
+      });
+  }
   return _manifest;
+}
+
+export async function preloadCovers(countryCodes) {
+  if (!countryCodes?.length) return false;
+  const manifest = await getManifest();
+  return !!manifest?.countries && countryCodes.every(code => manifest.countries.includes(code));
 }
 
 // True if a usable preloaded file exists for this feature (or admin level).

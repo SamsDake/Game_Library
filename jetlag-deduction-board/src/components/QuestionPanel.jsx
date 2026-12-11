@@ -9,9 +9,9 @@ import { useStore } from '../lib/store';
 import {
   circle, bisectorHalfPlane, multiBuffer, multiBufferLines, voronoiCell,
   lineCatchment, nearestLineGroup, containingPolygon, linesFromPolygons,
-  mainCluster, nearest, distanceKm, bboxOf, pt,
+  mainCluster, nearest, distanceKm, queryBounds, pt,
 } from '../lib/geometry';
-import { fetchFeature, clipPointsToZone, pointsWithinRadius, FEATURES, ADMIN_LEVELS, invalidateFeature } from '../lib/overpass';
+import { fetchFeature, pointsWithinRadius, FEATURES, ADMIN_LEVELS, invalidateFeature } from '../lib/overpass';
 import { elevationConstraint } from '../lib/elevation';
 
 function Section({ title, children }) {
@@ -50,6 +50,7 @@ export default function QuestionPanel() {
   const isElevation = cfg.special === 'elevation';
   const needSeeker = !seeker;
   const needZone = !currentZone;
+  const countryCodes = selectedIds.map(id => countries.find(country => country.id === id)?.code);
   const seekerPt = seeker ? pt(seeker.lng, seeker.lat) : null;
 
   function useGPS() {
@@ -110,8 +111,8 @@ export default function QuestionPanel() {
       return { geom: 'line', fc: linesFromPolygons(feats), complete: true, cached: false };
     }
     if (forceRefresh) invalidateFeature(feature);
-    const fetchBbox = bboxOf(baseZone || currentZone);
-    return fetchFeature(feature, fetchBbox, { adminLevel });
+    const fetchBbox = queryBounds(baseZone || currentZone, seeker);
+    return fetchFeature(feature, fetchBbox, { adminLevel, countryCodes });
   }
 
   // Status suffix that warns when data was partial (truncated/empty) so seekers
@@ -133,7 +134,7 @@ export default function QuestionPanel() {
     const others = ADMIN_LEVELS.filter((a) => a.level !== adminLevel);
     for (const a of others) {
       try {
-        const r = await fetchFeature('admin', bboxOf(baseZone || currentZone), { adminLevel: a.level });
+        const r = await fetchFeature('admin', queryBounds(baseZone || currentZone, seeker), { adminLevel: a.level, countryCodes });
         if (r?.fc?.features?.length) {
           const hit = containingPolygon(r.fc, seekerPt);
           if (hit) return ` Try “${a.label}” — the seeker is in “${hit.properties?.name}” there.`;
@@ -164,10 +165,8 @@ export default function QuestionPanel() {
         constraint = lineCatchment(fc, seekerPt, currentZone);
         detail = nearestLineGroup(seekerPt, fc).group || '';
       } else {
-        const clip = clipPointsToZone(fc, currentZone);
-        if (!clip.features.length) return setStatus('No such features in the zone.');
-        const near = nearest(seekerPt, clip);
-        constraint = voronoiCell(clip, near, currentZone);
+        const near = nearest(seekerPt, fc);
+        constraint = voronoiCell(fc, near, currentZone);
         detail = near.properties?.name || '';
       }
       if (!constraint) return setStatus('Could not build a catchment area.');
@@ -210,11 +209,9 @@ export default function QuestionPanel() {
         if (ds == null) return setStatus('Could not measure distance to a line.');
         buffers = multiBufferLines(fc, ds);
       } else {
-        const clip = clipPointsToZone(fc, currentZone);
-        if (!clip.features.length) return setStatus('No such features in the zone.');
-        const near = nearest(seekerPt, clip);
+        const near = nearest(seekerPt, fc);
         ds = distanceKm(seekerPt, near);
-        buffers = multiBuffer(clip, ds, seeker);
+        buffers = multiBuffer(fc, ds, seeker);
       }
       if (!buffers) return setStatus('Could not build buffer zones.');
 

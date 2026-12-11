@@ -7,7 +7,7 @@
 const DB_NAME = 'jetlag-game-state';
 const STORE = 'state';
 const DB_VERSION = 1;
-const KEY = 'v1';
+
 
 let _db = null;
 
@@ -25,22 +25,22 @@ function openDB() {
   });
 }
 
-export async function idbStateGet() {
+export async function idbStateGet(key = 'v1') {
   try {
     const db = await openDB();
     return await new Promise((resolve) => {
-      const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(KEY);
+      const req = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
       req.onsuccess = () => resolve(req.result ?? null);
       req.onerror = () => resolve(null);
     });
   } catch { return null; }
 }
 
-export async function idbStateSet(data) {
+export async function idbStateSet(data, key) {
   try {
     const db = await openDB();
     await new Promise((resolve, reject) => {
-      const req = db.transaction(STORE, 'readwrite').objectStore(STORE).put(data, KEY);
+      const req = db.transaction(STORE, 'readwrite').objectStore(STORE).put(data, key);
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
     });

@@ -96,7 +96,7 @@ export function HiderTerminal({ name, status, message, isAdmin, onSubmitProof, o
           </label>}
         </div>
       </div>}
-      {status.allDone && <div className="done-banner">Final objective complete. Survive until the clock runs out!</div>}
+      {status.allDone && <div className="done-banner">Final objective complete. Waiting for the rest of the match.</div>}
       {submitFlash && <div className="flash-banner">Nice! Next objective unlocked.</div>}
       <button className={`caught-btn${caughtArmed ? " armed" : ""}`} onClick={caughtClick}>
         {caughtArmed ? "Tap again to confirm" : "I'VE BEEN CAUGHT"}

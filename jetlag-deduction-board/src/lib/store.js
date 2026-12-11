@@ -11,19 +11,16 @@
 import { create } from 'zustand';
 import { unionAll, computeZone, areaKm2, mainCluster } from './geometry';
 import { idbStateGet, idbStateSet } from './idbState';
-import { pushState } from './sync';
-
-// Set to true while applying a remote state update so persist() skips the
-// pushState call and doesn't echo the change back to the server.
-let _suppressPush = false;
-
-// True once a room snapshot has been applied from the sync server. setCountries
-// resolves after a slow ~3 MB fetch, so without this flag it would clobber the
-// already-applied room state with this phone's stale local save (and push that
-// stale state back to the room).
-let _remoteApplied = false;
+import { connectBoard } from './sync';
 
 const LS_KEY = 'jetlag-deduction-v1';
+let roomKey = LS_KEY;
+let sync;
+let loading;
+
+function boardState(state) {
+  return { selectedIds: state.selectedIds, seeker: state.seeker, clues: state.clues };
+}
 
 // crypto.randomUUID() only exists in secure contexts (HTTPS or localhost). When
 // the app is opened over a plain-HTTP LAN address (e.g. http://192.168.x.x:5173
@@ -46,35 +43,18 @@ function makeId() {
   return 'id-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 }
 
-function persist(state) {
-  const data = {
-    selectedIds: state.selectedIds,
-    seeker: state.seeker,
-    clues: state.clues,
-  };
-  // Primary: IndexedDB — structured clone, no 5 MB cap, survives Safari clearing localStorage.
-  idbStateSet(data); // fire-and-forget
-  // Secondary: localStorage — synchronous fallback for browsers without IDB,
-  // and migration path for sessions that loaded state from localStorage.
-  try {
-    localStorage.setItem(LS_KEY, JSON.stringify(data));
-  } catch (e) {
-    console.warn('localStorage persist failed (probably quota)', e);
-  }
-  if (!_suppressPush) pushState(data);
+function persist(data, pending) {
+  const record = { data, pending };
+  idbStateSet(record, roomKey);
+  try { localStorage.setItem(roomKey, JSON.stringify(record)); } catch { /* storage can be full */ }
 }
 
-function loadPersistedSync() {
-  try {
-    const raw = localStorage.getItem(LS_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
+function loadPersistedSync(key) {
+  try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
 }
 
 // Recompute baseZone + currentZone and the derived stats, then persist.
-function recompute(set, get, patch = {}) {
+function recompute(set, get, patch = {}, remotePending) {
   const s = { ...get(), ...patch };
   const selectedFeatures = s.countries
     .filter((c) => s.selectedIds.includes(c.id))
@@ -92,7 +72,9 @@ function recompute(set, get, patch = {}) {
     zoneRev: (s.zoneRev || 0) + 1,
   };
   set(next);
-  persist({ ...s, ...next });
+  const data = boardState({ ...s, ...next });
+  const pending = remotePending ?? sync?.update(data);
+  if (pending) persist(data, pending);
 }
 
 export const useStore = create((set, get) => ({
@@ -115,29 +97,38 @@ export const useStore = create((set, get) => ({
   pending: null,          // scratch data for multi-step questions (e.g. hot/cold)
 
   // --- lifecycle ---
-  async setCountries(list) {
-    set({ countries: list });
-    // Prefer IndexedDB (primary, survives iOS Safari localStorage eviction).
-    // Fall back to localStorage for migration from older sessions.
-    let saved = await idbStateGet();
-    if (!saved) saved = loadPersistedSync();
-    if (_remoteApplied) {
-      // The room snapshot already arrived over sync (it beats the country
-      // fetch): recompute its zones now that countries are loaded, and leave
-      // the local save alone.
-      recompute(set, get, {});
-      return;
-    }
-    if (saved) {
-      recompute(set, get, {
-        selectedIds: saved.selectedIds || [],
-        seeker: saved.seeker || null,
-        clues: saved.clues || [],
-      });
-    } else {
-      recompute(set, get, {});
-    }
+  async openRoom(roomId, onStatus, signal) {
+    roomKey = `${LS_KEY}:${roomId}`;
+    loading ||= (async () => {
+      let saved = await idbStateGet(roomKey) || loadPersistedSync(roomKey);
+      if (!saved) {
+        // Legacy saves lacked room metadata. Migrate the first room opened once.
+        try {
+          const migrationKey = `${LS_KEY}:legacy-room`;
+          const owner = localStorage.getItem(migrationKey);
+          if (!owner) localStorage.setItem(migrationKey, roomId);
+          if (!owner || owner === roomId) saved = await idbStateGet() || loadPersistedSync(LS_KEY);
+        } catch { /* local storage is optional */ }
+      }
+      return saved;
+    })();
+    const saved = await loading;
+    if (signal.aborted) return;
+    const data = saved?.data ?? saved ?? boardState(get());
+    const pending = saved?.pending ?? [];
+    recompute(set, get, data, pending);
+    sync?.close();
+    sync = connectBoard(roomId, data, pending, (remote, outbox, error) => {
+      recompute(set, get, remote, outbox);
+      if (error) set({ status: error });
+    }, onStatus);
   },
+
+  setCountries(countries) {
+    recompute(set, get, { countries });
+  },
+
+  closeRoom() { sync?.close(); sync = undefined; },
 
   setStatus(status) { set({ status }); },
   setMapMode(mapMode) { set({ mapMode }); },
@@ -169,18 +160,4 @@ export const useStore = create((set, get) => ({
     recompute(set, get, { selectedIds: [], clues: [], seeker: null, pending: null });
   },
 
-  // Apply a state snapshot received from the sync server without echoing it back.
-  applyRemoteState(data) {
-    _remoteApplied = true;
-    _suppressPush = true;
-    try {
-      recompute(set, get, {
-        selectedIds: data.selectedIds || [],
-        seeker: data.seeker || null,
-        clues: data.clues || [],
-      });
-    } finally {
-      _suppressPush = false;
-    }
-  },
 }));

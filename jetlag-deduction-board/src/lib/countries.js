@@ -1,3 +1,5 @@
+import { idbStateGet, idbStateSet } from './idbState';
+
 // countries.js
 // Loads Natural Earth 1:50m admin-0 country borders (~3 MB) at runtime as the
 // default world-wide country list. For the bundled countries we additionally
@@ -48,24 +50,36 @@ async function loadPreloadedOutlines() {
 
 export async function loadCountries() {
   if (cache) return cache;
-  const res = await fetch(SOURCE);
-  if (!res.ok) throw new Error(`Failed to load country data (${res.status})`);
-  const fc = await res.json();
-  const outlines = await loadPreloadedOutlines();
+  const outlinesPromise = loadPreloadedOutlines();
+  let fc;
+  try {
+    const res = await fetch(SOURCE, { cache: 'force-cache', signal: AbortSignal.timeout(10000) });
+    if (!res.ok) throw new Error(`Failed to load country data (${res.status})`);
+    fc = await res.json();
+    if (!Array.isArray(fc.features)) throw new Error('Invalid country data');
+    void idbStateSet(fc, 'country-boundaries');
+  } catch {
+    fc = await idbStateGet('country-boundaries');
+  }
+  const outlines = await outlinesPromise;
+  if (!fc) {
+    const names = new Intl.DisplayNames(['en'], { type: 'region' });
+    return [...outlines].map(([code, feature]) => ({
+      id: feature.properties?.iso3 || (code === 'GB' ? 'GBR' : code),
+      code, name: names.of(code), feature,
+    }));
+  }
 
   cache = fc.features
-    .map((f) => {
+    .map(f => {
       const p = f.properties || {};
-      const iso = p.ISO_A3 && p.ISO_A3 !== '-99' ? p.ISO_A3 : (p.ADM0_A3 || p.NAME);
-      // Replace the coarse Natural Earth geometry with the higher-resolution OSM
-      // outline for bundled countries, matched by ISO alpha-2. The id stays the
-      // NE id so selection/persistence is unchanged.
-      const a2 = neAlpha2(p);
-      const hi = a2 ? outlines.get(a2) : null;
-      const feature = hi ? { type: 'Feature', properties: f.properties, geometry: hi.geometry } : f;
-      return { id: iso, name: p.NAME || p.ADMIN || iso, feature };
+      const id = p.ISO_A3 && p.ISO_A3 !== '-99' ? p.ISO_A3 : (p.ADM0_A3 || p.NAME);
+      const code = neAlpha2(p);
+      const hi = outlines.get(code);
+      const feature = hi ? { ...f, geometry: hi.geometry } : f;
+      return { id, code, name: p.NAME || p.ADMIN || id, feature };
     })
-    .filter((c) => c.id && c.name)
+    .filter(c => c.id && c.name)
     .sort((a, b) => a.name.localeCompare(b.name));
   return cache;
 }

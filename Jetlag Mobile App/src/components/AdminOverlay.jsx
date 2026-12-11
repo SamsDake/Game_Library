@@ -141,44 +141,47 @@ function GameAreaBlock({ state, actions }) {
 // ── Discord webhook: paste a URL to change where notifications get mirrored ──
 function DiscordWebhookBlock({ serverUrl }) {
   const [url, setUrl] = useState('');
-  const [loaded, setLoaded] = useState(false);
+  const [adminKey, setAdminKey] = useState('');
   const [status, setStatus] = useState('');
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`${serverUrl}/discord-webhook`)
-      .then(r => r.json())
-      .then(d => { if (!cancelled) { setUrl(d.url || ''); setLoaded(true); } })
-      .catch(() => { if (!cancelled) setLoaded(true); });
-    return () => { cancelled = true; };
-  }, [serverUrl]);
+  const [saving, setSaving] = useState(false);
 
   const save = async () => {
+    setSaving(true);
     setStatus('Saving…');
     try {
       const res = await fetch(`${serverUrl}/discord-webhook`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminKey}` },
         body: JSON.stringify({ url: url.trim() }),
       });
       const json = await res.json();
-      setStatus(json.ok ? (url.trim() ? 'Saved.' : 'Discord posting turned off.') : 'That doesn’t look like a Discord webhook URL.');
+      if (res.status === 401) setStatus('Incorrect webhook admin key.');
+      else if (res.status === 503) setStatus('Webhook management is not configured on the server.');
+      else if (!json.ok) setStatus('Could not save the webhook. Check the URL and try again.');
+      else {
+        setStatus(url.trim() ? 'Saved.' : 'Discord posting turned off.');
+        setUrl('');
+      }
     } catch {
       setStatus('Could not reach the server.');
+    } finally {
+      setSaving(false);
     }
   };
 
   return (
-    <Section title="Discord notifications" badge={loaded ? (url ? 'on' : 'off') : '…'}>
+    <Section title="Discord notifications">
       <p className="map-hint" style={{ marginBottom: 8 }}>
         Paste a Discord webhook URL to mirror game notifications to that channel. Leave blank and save to turn it off.
       </p>
+      <input className="text-in" type="password" placeholder="Webhook admin key"
+        value={adminKey} onChange={e => setAdminKey(e.target.value)} autoComplete="off" />
       <input
-        className="text-in" style={{ marginBottom: 8 }}
+        className="text-in" type="password" style={{ marginBottom: 8 }}
         placeholder="https://discord.com/api/webhooks/…"
-        value={url} onChange={e => setUrl(e.target.value)} disabled={!loaded}
+        value={url} onChange={e => setUrl(e.target.value)} disabled={saving}
       />
-      <Btn full size="sm" disabled={!loaded} onClick={save}>Save webhook URL</Btn>
+      <Btn full size="sm" disabled={!adminKey || saving} onClick={save}>Save webhook URL</Btn>
       {status && <p className="map-hint" style={{ marginTop: 6 }}>{status}</p>}
     </Section>
   );

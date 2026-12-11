@@ -14,6 +14,9 @@ let loadedRegionIds: string[] = [];
 export function loadRegions(): void {
   const all: Objective[] = [];
   const loaded: string[] = [];
+  // A place matching several category queries (e.g. a pub also tagged `shop`) is saved in each of
+  // those files with the same id and category; keep one copy so it can't fill two route slots.
+  const seen = new Set<string>();
   for (const region of REGIONS) {
     const dir = path.join(CACHE_ROOT, region.id);
     if (!fs.existsSync(dir)) continue;
@@ -22,7 +25,11 @@ export function loadRegions(): void {
       if (!file.endsWith(".json")) continue;
       try {
         const objectives = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as Objective[];
-        for (const objective of objectives) all.push(objective);
+        for (const objective of objectives) {
+          if (seen.has(objective.id)) continue;
+          seen.add(objective.id);
+          all.push(objective);
+        }
         regionCount += objectives.length;
       } catch (err) {
         console.warn(`[poi-index] could not read ${path.join(dir, file)}`, err instanceof Error ? err.message : err);

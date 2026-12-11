@@ -82,8 +82,11 @@ function App() {
       setPhase(payload.phase);
       const me = payload.roster.find(p => p.id === identityRef.current.playerId);
       if (me) {
+        roleRef.current = me.role;
         setMyRole(me.role);
         setMyReady(me.ready);
+        if (me.role) localStorage.setItem("hs_role", me.role);
+        else localStorage.removeItem("hs_role");
       }
       // Restores the right terminal after a page refresh mid-game — this event fires immediately
       // on every new socket connection (including a fresh page load), before join_game even resolves,
@@ -129,7 +132,9 @@ function App() {
     const onPlayerCaught = (payload: PlayerCaughtPayload) => {
       if (payload.playerId !== identityRef.current.playerId) return;
       if (payload.becameSeeker) {
+        roleRef.current = "SEEK";
         setMyRole("SEEK");
+        localStorage.setItem("hs_role", "SEEK");
         setHiderStatus(null);
         setMessage("You were caught! You're now a Seeker.");
         setScreen("seeker");
@@ -157,14 +162,14 @@ function App() {
       setHiderStatus(null);
       setSeekerStatus(null);
       setCountdownSeconds(null);
-      setScreen(roleRef.current === "ADMIN" ? "admin-panel" : "lobby");
+      setScreen(adminPinRef.current ? "admin-panel" : "lobby");
     };
     const onConnect = () => {
       autoRestorePendingRef.current = true;
       const { playerId: pid, playerSecret: secret } = identityRef.current;
-      if (connectedOnceRef.current && pid && secret && roleRef.current !== "ADMIN") {
+      if (connectedOnceRef.current && pid && secret && !adminPinRef.current) {
         socket.emit("join_game", { name: localStorage.getItem("hs_name") || "Player", role: roleRef.current, playerId: pid, playerSecret: secret });
-      } else if (connectedOnceRef.current && roleRef.current === "ADMIN" && adminPinRef.current) {
+      } else if (connectedOnceRef.current && adminPinRef.current) {
         // socket.data.isAdmin is per-connection on the server, so without a
         // silent re-auth every admin action after a reconnect fails admin_required.
         socket.emit("join_game", {
@@ -217,11 +222,13 @@ function App() {
       adminPin: payload.adminPin,
       playerId: payload.playerId || null,
       playerSecret: payload.playerSecret || null
-    }, (ack: { ok: boolean; error?: string; playerId?: string; playerSecret?: string; role?: Role | null }) => {
+    }, (ack: { ok: boolean; error?: string; playerId?: string; playerSecret?: string; role?: Role | null; isAdmin?: boolean }) => {
       if (!ack.ok || !ack.playerId || !ack.playerSecret) {
         setMessage(`Join failed: ${ack.error || "unknown"}`);
         return;
       }
+      identityRef.current = { playerId: ack.playerId, playerSecret: ack.playerSecret };
+      roleRef.current = ack.role ?? null;
       setPlayerId(ack.playerId);
       setPlayerSecret(ack.playerSecret);
       setMyRole(ack.role ?? null);
@@ -229,16 +236,20 @@ function App() {
       localStorage.setItem("hs_player_secret", ack.playerSecret);
       localStorage.setItem("hs_name", payload.name || name || "Player");
       if (ack.role) localStorage.setItem("hs_role", ack.role); else localStorage.removeItem("hs_role");
-      if (ack.role === "ADMIN") {
-        if (payload.adminPin) adminPinRef.current = payload.adminPin;
-        setAmAdmin(true); setAdminReturnScreen("lobby"); setScreen("admin-panel");
+      setAmAdmin(!!ack.isAdmin);
+      if (ack.isAdmin && payload.adminPin) {
+        adminPinRef.current = payload.adminPin;
+        setAdminReturnScreen("lobby");
+        setScreen("admin-panel");
       }
     });
   }
 
   function onNameChange(next: string) {
     setName(next);
-    join({ name: next, role: myRole, playerId, playerSecret });
+    // An admin re-asserting "ADMIN" without the PIN is rejected; the server keeps this
+    // connection's admin rights when the role is left empty.
+    join({ name: next, role: myRole === "ADMIN" ? null : myRole, playerId, playerSecret });
   }
 
   function selectRole(role: "HIDE" | "SEEK") {
@@ -272,12 +283,14 @@ function App() {
         setMessage(`Could not open that player's terminal: ${claimErrorText(ack.error || "unknown")}`);
         return;
       }
+      adminPinRef.current = null;
+      setAmAdmin(false);
       setPlayerId(ack.playerId);
       setPlayerSecret(ack.playerSecret);
       setMyRole(ack.role ?? null);
+      if (ack.name) { setName(ack.name); localStorage.setItem("hs_name", ack.name); }
       localStorage.setItem("hs_player_id", ack.playerId);
       localStorage.setItem("hs_player_secret", ack.playerSecret);
-      if (ack.name) { setName(ack.name); localStorage.setItem("hs_name", ack.name); }
       if (ack.role) localStorage.setItem("hs_role", ack.role); else localStorage.removeItem("hs_role");
       // The ack carries the terminal's current state, so the switch renders immediately — without
       // this, the terminal's render guard fails until the next server tick and the click looks dead.
@@ -339,7 +352,7 @@ function App() {
   }
 
   function submitAdminPin(pin: string) {
-    join({ name: name || "Admin", role: "ADMIN", adminPin: pin });
+    join({ name: name || "Admin", role: "ADMIN", adminPin: pin, playerId, playerSecret });
   }
 
   function playAgain() {

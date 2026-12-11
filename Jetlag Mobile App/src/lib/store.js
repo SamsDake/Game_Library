@@ -23,6 +23,7 @@ function freshState(cfg) {
   // deckConfig can be undefined if called without cfg (e.g., from AdminOverlay before initialization)
   const deckConfig = cfg?.deckConfig || DEFAULT_DECK_CONFIG;
   return {
+    runId: uid(),
     phase: 'lobby',
     roles: { A: null, B: null },
     countdownMs: (cfg?.countdownMins ?? 120) * 60000,
@@ -72,8 +73,15 @@ function loadState(cfg) {
       if (!s.map) s.map = freshMapState();
       if (!s.map.selectedCountryIds) s.map.selectedCountryIds = [];
       if (!s.map.cuts) s.map.cuts = [];
+      if (s.pendingDraw) {
+        const cards = s.pendingDraw.cards.filter(card => DECK_BY_ID[card.cardId]);
+        const keep = Math.min(cards.length, s.pendingDraw.keep);
+        s.pendingDraw = keep ? { ...s.pendingDraw, cards, keep } : null;
+      }
+      s.hand = (s.hand || []).filter(card => DECK_BY_ID[card.cardId]);
       // Migrate cuts saved before the on/off toggle existed → default enabled.
       s.map.cuts = s.map.cuts.map(c => (c.enabled === undefined ? { ...c, enabled: true } : c));
+      s.map = recomputeZone(s.map);
       return s;
     }
   } catch (e) {
@@ -102,6 +110,7 @@ function drawCards(deck, n, cfg) {
   const cards = [];
   for (let i = 0; i < n; i++) {
     if (d.length === 0) d = buildDeck(cfg);
+    if (!d.length) break;
     cards.push({ uid: uid(), cardId: d.pop() });
   }
   return { cards, deck: d };
@@ -120,7 +129,7 @@ function nextSpottyMemoryCat(s) {
 }
 
 // Recompute currentZone from baseZone + all cuts
-function recomputeZone(map) {
+export function recomputeZone(map) {
   if (!map.baseZone) return { ...map, currentZone: null };
   let zone = map.baseZone;
   for (const cut of map.cuts) {
@@ -143,11 +152,12 @@ export function useGameStore(cfg) {
   useEffect(() => {
     if (state.phase === 'countdown' && state.countdownEndsAt && now >= state.countdownEndsAt) {
       setState(s => {
+        if (s.phase !== 'countdown' || !s.countdownEndsAt || now < s.countdownEndsAt) return s;
         const nUid = `cdwn_done_${s.countdownEndsAt}`;
         const notifications = s.notifications.some(n => n.uid === nUid)
           ? s.notifications
-          : [{ uid: nUid, to: 'both', title: 'Head start over!', text: 'The seekers are coming — the hunt has begun!', at: Date.now() }, ...s.notifications].slice(0, 8);
-        return { ...s, phase: 'hunt', huntStartedAt: Date.now(), notifications, feed: logIn(s, 'Head start over — the hunt is on!') };
+          : [{ uid: nUid, to: 'both', title: 'Head start over!', text: 'The seekers are coming — the hunt has begun!', at: s.countdownEndsAt }, ...s.notifications].slice(0, 8);
+        return { ...s, phase: 'hunt', huntStartedAt: s.countdownEndsAt, notifications, feed: logIn(s, 'Head start over — the hunt is on!') };
       });
     }
   }, [now, state.phase, state.countdownEndsAt]);
@@ -174,14 +184,19 @@ export function useGameStore(cfg) {
 
   useEffect(() => {
     if (state.relocateEndsAt && now >= state.relocateEndsAt) {
-      setState(s => ({ ...s, relocateEndsAt: null, paused: false, pausedAccum: s.pausedAccum + (s.pausedAt ? Date.now() - s.pausedAt : 0), pausedAt: null, feed: logIn(s, 'Relocation over — hunt resumes.') }));
+      setState(s => {
+        if (!s.relocateEndsAt || now < s.relocateEndsAt) return s;
+        const pausedFor = s.pausedAt ? Math.max(0, s.relocateEndsAt - s.pausedAt) : 0;
+        return { ...s, relocateEndsAt: null, paused: false, pausedAccum: s.pausedAccum + pausedFor,
+          pausedAt: null, feed: logIn(s, 'Relocation over — hunt resumes.') };
+      });
     }
   }, [now, state.relocateEndsAt]);
 
   const countdownRemaining = state.countdownEndsAt ? Math.max(0, state.countdownEndsAt - now) : state.countdownMs;
   const relocateRemaining = state.relocateEndsAt ? Math.max(0, state.relocateEndsAt - now) : 0;
   const hideAnchor = state.huntFrozenAt || now;
-  const pausedTotal = state.pausedAccum + (state.paused && !state.huntFrozenAt && state.pausedAt ? now - state.pausedAt : 0);
+  const pausedTotal = state.pausedAccum + (state.paused && state.pausedAt ? Math.max(0, hideAnchor - state.pausedAt) : 0);
   const hideElapsed = state.huntStartedAt ? Math.max(0, hideAnchor - state.huntStartedAt - pausedTotal + state.bonusMs) : 0;
 
   useEffect(() => {
@@ -197,7 +212,7 @@ export function useGameStore(cfg) {
   const actions = {
     pickRole(p, role) { patch(s => ({ ...s, roles: { ...s.roles, [p]: role } })); },
     clearRole(p) { patch(s => ({ ...s, roles: { ...s.roles, [p]: null } })); },
-    startGame() { patch(s => ({ ...s, phase: 'countdown', countdownEndsAt: Date.now() + s.countdownMs, feed: logIn(s, 'Countdown started — hiders, go hide!') })); },
+    startGame() { patch(s => ({ ...s, phase: 'countdown', found: { hider: false, seeker: false }, countdownEndsAt: Date.now() + s.countdownMs, feed: logIn(s, 'Countdown started — hiders, go hide!') })); },
     skipCountdown() { patch(s => ({ ...s, phase: 'hunt', huntStartedAt: Date.now(), countdownEndsAt: Date.now(), feed: logIn(s, 'Head start skipped.') })); },
 
     askQuestion(catId, optIndex, customValue, askedLoc) {
@@ -274,12 +289,13 @@ export function useGameStore(cfg) {
         if (useBonus) baseDraw += 1;
         const { draw: dN, keep: kN } = isFree ? { draw: 0, keep: 0 } : applyDrawPenalty(baseDraw, cat.keep, penalty);
         const { cards, deck } = drawCards(s.deck, dN, s.deckConfig);
+        const kept = Math.min(kN, cards.length);
         let photos = s.photos; let photoUid = null;
         if (photoDataUrl) {
           photoUid = uid();
           photos = [...s.photos, { uid: photoUid, kind: 'answer', label: aq.optStr, dataUrl: photoDataUrl, at: Date.now(), by: 'hider' }];
         }
-        const answer = { value: value || (photoDataUrl ? 'Photo sent' : ''), photoUid, at: Date.now(), penalty, drew: dN, kept: kN };
+        const answer = { value: value || (photoDataUrl ? 'Photo sent' : ''), photoUid, at: Date.now(), penalty, drew: cards.length, kept };
         // Auto-commit a CONFIRMED map cut for the pure-geometry categories using the
         // GPS captured when the question was asked (shared GPS, else the auto pin).
         // Feature-based categories (matching/measuring/tentacles) need async OSM
@@ -300,10 +316,10 @@ export function useGameStore(cfg) {
           map = recomputeZone({ ...s.map, cuts: [...s.map.cuts, full] });
         }
         return { ...s, activeQuestion: null, deck, photos, map, drawBonus: useBonus ? s.drawBonus - 1 : s.drawBonus, freeQuestion: isFree ? 0 : s.freeQuestion,
-          pendingDraw: { cards, keep: kN, questionId: aq.id, penalty },
+          pendingDraw: kept ? { cards, keep: kept, questionId: aq.id, penalty } : null,
           questionLog: [{ ...aq, answer }, ...s.questionLog],
           notifications: notif(s, 'seeker', 'Hider answered', answer.value),
-          feed: logIn(s, penalty ? `Hider answered late — draw ${dN}, keep ${kN}.` : `Hider answered: ${answer.value}`) };
+          feed: logIn(s, penalty ? `Hider answered late — draw ${cards.length}, keep ${kept}.` : `Hider answered: ${answer.value}`) };
       });
     },
 
@@ -495,7 +511,7 @@ export function useGameStore(cfg) {
     submitNames(names, redeemCardUids = []) {
       patch(s => {
         const anchor = s.huntFrozenAt || Date.now();
-        const paused = s.pausedAccum + (s.paused && !s.huntFrozenAt && s.pausedAt ? anchor - s.pausedAt : 0);
+        const paused = s.pausedAccum + (s.paused && s.pausedAt ? Math.max(0, anchor - s.pausedAt) : 0);
         const extraMs = (s.conditionalBonuses || []).filter(b => b.applies === true).reduce((acc, b) => acc + b.min * 60000, 0);
         const redeemSet = new Set(redeemCardUids);
         const endgameMs = s.hand.filter(h => redeemSet.has(h.uid)).reduce((acc, h) => acc + (DECK_BY_ID[h.cardId]?.bonusMin || 0) * 60000, 0);
@@ -512,6 +528,7 @@ export function useGameStore(cfg) {
         const n = { ...s, phase };
         const now = Date.now();
         if (phase === 'lobby') {
+          n.found = { hider: false, seeker: false };
           n.countdownEndsAt = null;
           n.huntStartedAt = null;
           n.huntFrozenAt = null;
@@ -521,6 +538,7 @@ export function useGameStore(cfg) {
           n.pausedAccum = 0;
         }
         if (phase === 'countdown') {
+          n.found = { hider: false, seeker: false };
           n.countdownEndsAt = now + s.countdownMs;
           n.huntStartedAt = null;
           n.huntFrozenAt = null;

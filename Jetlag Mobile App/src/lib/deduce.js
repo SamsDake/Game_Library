@@ -8,9 +8,9 @@
 import {
   computeConstraint, bisectorHalfPlane, voronoiCell, multiBuffer, multiBufferLines,
   containingPolygon, lineCatchment, nearestLineGroup, linesFromPolygons, mainCluster,
-  nearest, distanceKm, bboxOf, pt, parseKm, radarCircle,
+  nearest, distanceKm, queryBounds, pt, parseKm, radarCircle,
 } from './geometry.js';
-import { fetchFeature, clipPointsToZone, pointsWithinRadius } from './overpass.js';
+import { fetchFeature, pointsWithinRadius } from './overpass.js';
 import { elevationConstraint } from './elevation.js';
 import { countryId } from './useCountries.js';
 import { CAT_BY_ID } from './data.js';
@@ -87,7 +87,7 @@ export async function tentacleCandidates(q, ctx) {
   const origin = deductionOrigin(q);
   if (!origin) return { error: 'No seeker location was captured for this question.' };
   const radiusKm = parseKm(opt.radius) || 2;
-  const res = await getFeatureData(feature, undefined, ctx);
+  const res = await getFeatureData(feature, undefined, ctx, origin);
   const within = pointsWithinRadius(res.fc, origin, radiusKm * 1000);
   return { candidates: within, radiusKm, origin, feature: opt.feature };
 }
@@ -108,7 +108,6 @@ const sameFeature = (a, b) => !!(a && b) &&
 export async function autoAnswer(q, hiderLoc, ctx) {
   if (!hiderLoc) return { error: 'Could not read your location.' };
   const hiderPt = pt(hiderLoc.lng, hiderLoc.lat);
-  const zone = ctx.currentZone || ctx.baseZone;
   const origin = deductionOrigin(q);
 
   if (q.catId === 'radar') {
@@ -134,7 +133,7 @@ export async function autoAnswer(q, hiderLoc, ctx) {
     const { feature, adminLevel } = m;
     if (feature === 'sealevel') return { error: "Sea level can't be auto-answered — please answer manually." };
 
-    const res = await getFeatureData(feature, adminLevel, ctx);
+    const res = await getFeatureData(feature, adminLevel, ctx, origin);
     const fc = res.fc;
     if (!fc?.features?.length) return { error: 'No such features in the play area.' };
 
@@ -147,9 +146,7 @@ export async function autoAnswer(q, hiderLoc, ctx) {
       } else if (res.geom === 'line') {
         same = nearestLineGroup(originPt, fc).group === nearestLineGroup(hiderPt, fc).group;
       } else {
-        const clip = clipPointsToZone(fc, zone);
-        if (!clip.features.length) return { error: 'No such features in the play area.' };
-        same = sameFeature(nearest(originPt, clip), nearest(hiderPt, clip));
+        same = sameFeature(nearest(originPt, fc), nearest(hiderPt, fc));
       }
       return { value: same ? 'Yes' : 'No' };
     }
@@ -161,10 +158,8 @@ export async function autoAnswer(q, hiderLoc, ctx) {
       dHider = nearestLineGroup(hiderPt, fc).distanceKm;
       if (dSeeker == null || dHider == null) return { error: 'Could not measure distance to a line.' };
     } else {
-      const clip = clipPointsToZone(fc, zone);
-      if (!clip.features.length) return { error: 'No such features in the play area.' };
-      dSeeker = distanceKm(originPt, nearest(originPt, clip));
-      dHider = distanceKm(hiderPt, nearest(hiderPt, clip));
+      dSeeker = distanceKm(originPt, nearest(originPt, fc));
+      dHider = distanceKm(hiderPt, nearest(hiderPt, fc));
     }
     return { value: dHider <= dSeeker ? 'Closer' : 'Further' };
   }
@@ -173,21 +168,24 @@ export async function autoAnswer(q, hiderLoc, ctx) {
 }
 
 // Fetch the feature collection for a layer, mirroring DeductionConsole.getData.
-async function getFeatureData(feature, adminLevel, ctx) {
+async function getFeatureData(feature, adminLevel, ctx, origin) {
   if (feature === 'border') {
     const feats = (ctx.countries || [])
       .filter((f) => (ctx.selectedIds || []).includes(countryId(f)))
       .map((f) => mainCluster(f));
     return { geom: 'line', fc: linesFromPolygons(feats) };
   }
-  return fetchFeature(feature, bboxOf(ctx.baseZone || ctx.currentZone), { adminLevel: adminLevel || 6 });
+  const codes = ctx.selectedIds.map(id => /^[A-Z]{2}$/.test(id) ? id : id === 'France' ? 'FR' : null);
+  return fetchFeature(feature, queryBounds(ctx.baseZone || ctx.currentZone, origin), {
+    adminLevel: adminLevel || 6, countryCodes: codes,
+  });
 }
 
 // Resolve an answered question into { geometry, mode, kind, label } (a confirmed
 // cut), or { needsPick, candidates, ... } (Tentacles), or { error }.
 export async function resolveDeduction(q, ctx) {
   const val = (q.answer?.value || '');
-  const zone = ctx.currentZone || ctx.baseZone;
+  const zone = ctx.currentZone;
   const origin = deductionOrigin(q);
 
   if (q.catId === 'radar') {
@@ -222,7 +220,7 @@ export async function resolveDeduction(q, ctx) {
         : { error: 'Elevation data unavailable.' };
     }
 
-    const res = await getFeatureData(feature, adminLevel, ctx);
+    const res = await getFeatureData(feature, adminLevel, ctx, origin);
     const fc = res.fc;
     if (!fc?.features?.length) return { error: 'No such features in the zone.' };
 
@@ -235,9 +233,7 @@ export async function resolveDeduction(q, ctx) {
       } else if (res.geom === 'line') {
         constraint = lineCatchment(fc, originPt, zone);
       } else {
-        const clip = clipPointsToZone(fc, zone);
-        if (!clip.features.length) return { error: 'No such features in the zone.' };
-        constraint = voronoiCell(clip, nearest(originPt, clip), zone);
+        constraint = voronoiCell(fc, nearest(originPt, fc), zone);
       }
       if (!constraint) return { error: 'Could not build a catchment area.' };
       return { geometry: constraint, mode: same ? 'intersect' : 'difference', kind: 'nearest', label: `Matching ${q.optStr}: ${val}` };
@@ -251,11 +247,9 @@ export async function resolveDeduction(q, ctx) {
       if (ds == null) return { error: 'Could not measure distance to a line.' };
       buffers = multiBufferLines(fc, ds);
     } else {
-      const clip = clipPointsToZone(fc, zone);
-      if (!clip.features.length) return { error: 'No such features in the zone.' };
-      const near = nearest(originPt, clip);
+      const near = nearest(originPt, fc);
       ds = distanceKm(originPt, near);
-      buffers = multiBuffer(clip, ds);
+      buffers = multiBuffer(fc, ds);
     }
     if (!buffers) return { error: 'Could not build buffer zones.' };
     return { geometry: buffers, mode: closer ? 'intersect' : 'difference', kind: 'relative', label: `Measuring ${q.optStr}: ${val}` };
@@ -271,7 +265,7 @@ export async function resolveDeduction(q, ctx) {
     if (val === tentacleOutsideLabel(q)) {
       return { geometry: radarCircle(origin, radiusKm), mode: 'difference', kind: 'target', label: `${baseLabel}: not within ${opt.radius}` };
     }
-    const res = await getFeatureData(feature, undefined, ctx);
+    const res = await getFeatureData(feature, undefined, ctx, origin);
     const within = pointsWithinRadius(res.fc, origin, radiusKm * 1000);
     if (!within.features.length) return { error: `No ${opt.feature.toLowerCase()} within ${opt.radius} of where you asked.` };
     // Hider tapped an exact place → auto-build its catchment cell.

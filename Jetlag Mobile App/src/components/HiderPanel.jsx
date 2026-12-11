@@ -218,7 +218,7 @@ function AnswerBlock({ aq, hand, actions, pausedTotal, state }) {
       finally { if (!cancelled) setTLoading(false); }
     })();
     return () => { cancelled = true; };
-  }, [aq.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [aq.id, aq.optIndex]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const autoReady = aq.catId === 'thermometer' ? !!aq.gps?.p2 : isTentacles ? !!tCands : true;
   // Hiders can't answer until the seeker's required GPS has arrived.

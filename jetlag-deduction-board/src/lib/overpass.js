@@ -9,7 +9,7 @@
 import * as turf from '@turf/turf';
 import osmtogeojson from 'osmtogeojson';
 import { idbGet, idbSet, idbClear } from './idbCache.js';
-import { fetchFeaturePreloaded } from './preload.js';
+import { fetchFeaturePreloaded, preloadCovers } from './preload.js';
 
 const ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
@@ -216,37 +216,10 @@ function cacheKey(key, bbox, adminLevel) {
   return `${key}|${r}|${adminLevel ?? ''}`;
 }
 
-// Does any preloaded feature fall inside the requested bbox? The bundle only
-// covers a fixed set of countries, so a query over a non-bundled country must
-// fall through to the cache/network path instead of returning bundle-only data
-// that the caller would clip away to nothing.
-function anyFeatureInBbox(fc, bbox) {
-  const [w, s, e, n] = bbox;
-  const inBox = (c) => c[0] >= w && c[0] <= e && c[1] >= s && c[1] <= n;
-  for (const f of fc.features || []) {
-    const g = f.geometry;
-    if (!g) continue;
-    // Any vertex inside counts (points, lines and polygons alike).
-    const stack = [g.coordinates];
-    while (stack.length) {
-      const c = stack.pop();
-      if (typeof c[0] === 'number') { if (inBox(c)) return true; }
-      else for (const cc of c) stack.push(cc);
-    }
-  }
-  return false;
-}
-
 export async function fetchFeature(key, bbox, opts = {}) {
-  // Tier 0: preloaded bundle (instant, offline, authoritative for the bundled
-  // countries). If a preload file exists for this feature AND covers the
-  // requested area, use it and skip the cache/network entirely. The caller
-  // clips to the current zone locally.
-  if (!_bypassPreload.has(key)) {
-    try {
-      const pre = await fetchFeaturePreloaded(key, opts.adminLevel, FEATURES[key]?.geom);
-      if (pre && pre.fc?.features?.length > 0 && anyFeatureInBbox(pre.fc, bbox)) return pre;
-    } catch { /* fall through to cache/network */ }
+  if (!_bypassPreload.has(key) && await preloadCovers(opts.countryCodes)) {
+    const pre = await fetchFeaturePreloaded(key, opts.adminLevel, FEATURES[key]?.geom);
+    if (pre?.fc?.features?.length) return pre;
   }
 
   const ck = cacheKey(key, bbox, opts.adminLevel);
@@ -293,12 +266,6 @@ export function invalidateFeature(key) {
 export { idbList } from './idbCache.js';
 
 // ---- helpers for Category 5 (points only) ----
-export function clipPointsToZone(pointsFC, zone) {
-  if (!zone) return pointsFC;
-  return turf.featureCollection(pointsFC.features.filter((p) => {
-    try { return turf.booleanPointInPolygon(p, zone); } catch { return true; }
-  }));
-}
 export function pointsWithinRadius(pointsFC, origin, radiusMeters) {
   const o = turf.point([origin.lng, origin.lat]);
   return turf.featureCollection(pointsFC.features.filter(

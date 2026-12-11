@@ -13,7 +13,11 @@ dist-ssr
 *.local
 
 # Private VAPID key — server regenerates this on first run
-server/vapid.json
+vapid.json
+server/discord-webhook.json
+server/game-state.json
+server/game-state.json.tmp
+server/native-push-tokens.json
 
 # Persisted push subscriptions (device endpoints) — recreated as phones subscribe
 server/push-subs.json

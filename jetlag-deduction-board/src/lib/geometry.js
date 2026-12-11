@@ -197,14 +197,17 @@ export function multiBufferLines(linesFC, radiusKm, _seeker) {
 export function voronoiCell(pointsFC, targetPoint, clipZone) {
   if (!pointsFC.features.length) return null;
   if (pointsFC.features.length === 1) return clipZone;
-  const bb = turf.bbox(turf.buffer(clipZone, 30, { units: 'kilometers' }) || clipZone);
-  let vor; try { vor = turf.voronoi(pointsFC, { bbox: bb }); } catch { return null; }
-  let cell = null;
-  turf.featureEach(vor, (f) => {
-    if (f && turf.booleanPointInPolygon(turf.center(targetPoint), f)) cell = f;
-  });
-  if (!cell) return null;
-  return safeIntersect(cell, clipZone);
+  const [w, s, e, n] = turf.bbox(turf.buffer(clipZone, 30, { units: 'kilometers' }) || clipZone);
+  const [pw, ps, pe, pn] = turf.bbox(pointsFC);
+  const bbox = [Math.min(w, pw), Math.min(s, ps), Math.max(e, pe), Math.max(n, pn)];
+  const [lng, lat] = targetPoint.geometry.coordinates;
+  const siteIndex = pointsFC.features.findIndex(point =>
+    point.geometry.coordinates[0] === lng && point.geometry.coordinates[1] === lat
+  );
+  let vor;
+  try { vor = turf.voronoi(pointsFC, { bbox }); } catch { return null; }
+  const cell = vor.features[siteIndex];
+  return cell ? safeIntersect(cell, clipZone) ?? cell : null;
 }
 
 // Category 1 (lines) — nearest line group + dissolved catchment.
@@ -296,3 +299,11 @@ export function maskPolygon(zone) {
   return safeDifference(world, zone) || world;
 }
 export function pt(lng, lat) { return turf.point([lng, lat]); }
+
+// Fetch features across the edge of the playable area and around the seeker.
+export function queryBounds(zone, seeker) {
+  const region = turf.buffer(zone, 30, { units: 'kilometers' }) || zone;
+  if (!seeker) return turf.bbox(region);
+  const origin = turf.buffer(turf.point([seeker.lng, seeker.lat]), 30, { units: 'kilometers' });
+  return turf.bbox(turf.featureCollection([region, origin]));
+}

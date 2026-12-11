@@ -18,7 +18,7 @@ export function GameEnd({ endReason, stats, gallery, isAdmin, onPlayAgain }: {
     : endReason === "time_up"
       ? "The hiders survived the full game without being caught."
       : endReason === "objectives_complete"
-        ? "All hiders completed every objective."
+        ? "Every remaining hider completed their objectives."
         : "The admin ended the game early.";
 
   return <div className="app">

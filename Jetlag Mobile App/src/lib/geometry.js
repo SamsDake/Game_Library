@@ -1,4 +1,4 @@
-// geometry.js — Turf-based GIS operations for the seeker map (Turf v6 API)
+// geometry.js — Turf-based GIS operations for the seeker map
 import * as turf from '@turf/turf';
 
 // World bounding box as a polygon (for mask computation)
@@ -7,7 +7,7 @@ const WORLD_BBOX = [-180, -85, 180, 85];
 // Turf v7 boolean ops take a single FeatureCollection (NOT two args like v6).
 export function safeIntersect(a, b) {
   if (!a || !b) return null;
-  try { return turf.intersect(turf.featureCollection([a, b])); } catch { return null; }
+  try { return turf.intersect(turf.featureCollection([a, b])); } catch { return undefined; }
 }
 export function safeDifference(a, b) {
   if (!a) return null;
@@ -56,7 +56,7 @@ export function maskPolygon(zone) {
 // mode='difference' → subtract the polygon from the zone
 export function applyClue(zone, cluePolygon, mode) {
   if (!zone || !cluePolygon) return zone;
-  if (mode === 'intersect') return safeIntersect(zone, cluePolygon) || zone;
+  if (mode === 'intersect') return safeIntersect(zone, cluePolygon);
   if (mode === 'difference') { const d = safeDifference(zone, cluePolygon); return d !== undefined ? d : zone; }
   return zone;
 }
@@ -213,14 +213,17 @@ export function multiBufferLines(linesFC, radiusKm) {
 export function voronoiCell(pointsFC, targetPoint, clipZone) {
   if (!pointsFC.features.length) return null;
   if (pointsFC.features.length === 1) return clipZone;
-  const bb = turf.bbox(turf.buffer(clipZone, 30, { units: 'kilometers' }) || clipZone);
-  let vor; try { vor = turf.voronoi(pointsFC, { bbox: bb }); } catch { return null; }
-  let cell = null;
-  turf.featureEach(vor, (f) => {
-    if (f && turf.booleanPointInPolygon(turf.center(targetPoint), f)) cell = f;
-  });
-  if (!cell) return null;
-  return safeIntersect(cell, clipZone);
+  const [w, s, e, n] = turf.bbox(turf.buffer(clipZone, 30, { units: 'kilometers' }) || clipZone);
+  const [pw, ps, pe, pn] = turf.bbox(pointsFC);
+  const bbox = [Math.min(w, pw), Math.min(s, ps), Math.max(e, pe), Math.max(n, pn)];
+  const [lng, lat] = targetPoint.geometry.coordinates;
+  const siteIndex = pointsFC.features.findIndex(point =>
+    point.geometry.coordinates[0] === lng && point.geometry.coordinates[1] === lat
+  );
+  let vor;
+  try { vor = turf.voronoi(pointsFC, { bbox }); } catch { return null; }
+  const cell = vor.features[siteIndex];
+  return cell ? safeIntersect(cell, clipZone) ?? cell : null;
 }
 
 // Category 1 (lines) — nearest line group + its distance.
@@ -303,3 +306,11 @@ export function distanceKm(a, b) { return turf.distance(a, b, { units: 'kilomete
 export function areaKm2(zone) { if (!zone) return 0; try { return turf.area(zone) / 1e6; } catch { return 0; } }
 export function bboxOf(zone) { return turf.bbox(zone); }
 export function pt(lng, lat) { return turf.point([lng, lat]); }
+
+// Fetch features across the edge of the playable area and around the seeker.
+export function queryBounds(zone, seeker) {
+  const region = zone && (turf.buffer(zone, 30, { units: 'kilometers' }) || zone);
+  if (!seeker) return turf.bbox(region);
+  const origin = turf.buffer(turf.point([seeker.lng, seeker.lat]), 30, { units: 'kilometers' });
+  return turf.bbox(turf.featureCollection(region ? [region, origin] : [origin]));
+}
