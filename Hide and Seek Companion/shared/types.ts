@@ -90,6 +90,10 @@ export interface HiderRunState {
   caughtAt: number | null;
   becameSeeker: boolean;
   proofs: ProofRecord[];
+  // Alternate objective per stage, keyed by route index (see generateAlternates). Either the
+  // route objective or its alternate completes that stage. Optional so games saved before this
+  // field existed still load.
+  alternates?: Record<number, Objective>;
 }
 
 export type EndReason = "caught" | "time_up" | "admin_ended" | "objectives_complete";
@@ -160,6 +164,8 @@ export interface GameStartedPayload {
 export interface HiderStatusPayload {
   objectiveIndex: number;
   objective: Objective | null;
+  // Set when the current stage has an alternate the hider may prove instead of `objective`.
+  alternateObjective: Objective | null;
   totalObjectives: number;
   secondsRemaining: number;
   allDone: boolean;
@@ -174,6 +180,10 @@ export interface SeekerRouteProgress {
   status: "upcoming" | "in_progress" | "completed";
   // Seconds elapsed since game start when the proof was submitted, not an epoch timestamp.
   completedAt: number | null;
+  // This stage's alternate, revealed once the hider reaches the stage; null otherwise.
+  alternate: Objective | null;
+  // Which of the stage's objectives the hider proved (route objective or alternate), once completed.
+  completedObjectiveId: string | null;
 }
 
 export interface SeekerRouteView {
@@ -193,6 +203,13 @@ export interface SeekerStatusPayload {
 export interface ProofAcceptedPayload {
   proof: ProofRecord;
   hiderId: string;
+}
+
+export interface AlternateUnlockedPayload {
+  hiderId: string;
+  hiderName: string;
+  objectiveIndex: number;
+  objective: Objective;
 }
 
 export interface PlayerCaughtPayload {

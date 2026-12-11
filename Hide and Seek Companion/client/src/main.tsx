@@ -4,6 +4,7 @@ import { io, Socket } from "socket.io-client";
 import "./styles.css";
 import { apiUrl, socketIoPath, socketServerUrl } from "./api";
 import type {
+  AlternateUnlockedPayload,
   CountdownTickPayload,
   GameConfig,
   GameOverPayload,
@@ -121,6 +122,10 @@ function App() {
     const onProofAccepted = (payload: ProofAcceptedPayload) => {
       if (payload.hiderId === identityRef.current.playerId) myProofsRef.current = [...myProofsRef.current, payload.proof];
     };
+    const onAlternateUnlocked = (payload: AlternateUnlockedPayload) => {
+      if (roleRef.current === "HIDE") return;
+      setMessage(`${payload.hiderName} unlocked an alternate for objective ${payload.objectiveIndex + 1}: ${payload.objective.name}`);
+    };
     const onPlayerCaught = (payload: PlayerCaughtPayload) => {
       if (payload.playerId !== identityRef.current.playerId) return;
       if (payload.becameSeeker) {
@@ -179,6 +184,7 @@ function App() {
     socket.on("seeker_status", onSeekerStatus);
     socket.on("proof_accepted", onProofAccepted);
     socket.on("player_caught", onPlayerCaught);
+    socket.on("alternate_unlocked", onAlternateUnlocked);
     socket.on("game_over", onGameOver);
     socket.on("force_reset", onForceReset);
     if (socket.connected) connectedOnceRef.current = true;
@@ -191,6 +197,7 @@ function App() {
       socket.off("seeker_status", onSeekerStatus);
       socket.off("proof_accepted", onProofAccepted);
       socket.off("player_caught", onPlayerCaught);
+      socket.off("alternate_unlocked", onAlternateUnlocked);
       socket.off("game_over", onGameOver);
       socket.off("force_reset", onForceReset);
       socket.off("connect", onConnect);
@@ -304,11 +311,12 @@ function App() {
     });
   }
 
-  async function submitProof(objectiveIndex: number, photo: File): Promise<{ ok: boolean; error?: string }> {
+  async function submitProof(objectiveIndex: number, objectiveId: string, photo: File): Promise<{ ok: boolean; error?: string }> {
     const form = new FormData();
     form.append("playerId", playerId);
     form.append("playerSecret", playerSecret);
     form.append("objectiveIndex", String(objectiveIndex));
+    form.append("objectiveId", objectiveId);
     form.append("photo", photo);
     try {
       const response = await fetch(apiUrl("/api/proofs"), { method: "POST", body: form });

@@ -141,6 +141,8 @@ a.btn { display: block; text-align: center; text-decoration: none; }
 .pin-current { width: 34px; height: 34px; background: var(--orange); color: #2a0d06; }
 .pin-upcoming { width: 34px; height: 34px; background: var(--surface2); color: var(--text); border: 1px solid var(--border); }
 .pin-done { width: 34px; height: 34px; background: var(--teal); }
+.pin-skipped { width: 34px; height: 34px; background: var(--surface2); color: var(--muted); border: 1px solid var(--border); opacity: .5; }
+.pin-alt { border-style: dashed; }
 .pin-me { width: 16px; height: 16px; border-radius: 50%; background: #4d8cff; border: 3px solid #fff; box-shadow: 0 0 0 5px rgba(77, 140, 255, .35); }
 
 .countdown-num { font-size: 96px; font-weight: 700; }
@@ -163,6 +165,8 @@ a.btn { display: block; text-align: center; text-decoration: none; }
 .objective-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
 .objective-cat { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
 .objective-name { font-size: 20px; font-weight: 700; }
+.alt-note { color: var(--orange); font-size: 13px; }
+.alt-choice { display: flex; gap: 8px; }
 
 .proof-panel { display: flex; flex-direction: column; gap: 10px; }
 .proof-btn {
@@ -196,6 +200,8 @@ a.btn { display: block; text-align: center; text-decoration: none; }
 }
 .route-row.completed { opacity: .6; }
 .route-row.in_progress { border-color: var(--orange); }
+.route-row.skipped { opacity: .4; }
+.route-row.alt { margin-left: 24px; border-style: dashed; }
 .route-num { width: 22px; text-align: center; color: var(--muted); }
 .route-info { flex: 1; text-align: left; }
 .route-name { font-size: 14px; }
@@ -205,6 +211,7 @@ a.btn { display: block; text-align: center; text-decoration: none; }
 .status-pill.upcoming { background: var(--surface2); color: var(--muted); }
 .status-pill.in_progress { background: var(--orange-dim); color: var(--orange); }
 .status-pill.completed { background: var(--teal-dim); color: var(--teal); }
+.status-pill.skipped { background: var(--surface2); color: var(--muted); text-decoration: line-through; }
 .route-map-link { color: var(--muted); font-size: 12px; text-decoration: underline; white-space: nowrap; }
 
 .end-headline { font-size: 36px; font-weight: 700; }

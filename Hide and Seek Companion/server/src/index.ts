@@ -23,7 +23,7 @@ import type {
 import { OBJECTIVE_CATEGORIES } from "../../shared/poi-categories";
 import { StateStore } from "./state-store";
 import { estimateAvailable, loadedRegions, loadRegions } from "./poi-index";
-import { generateRoute } from "./route-gen";
+import { generateAlternates, generateRoute } from "./route-gen";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../..");
@@ -164,7 +164,8 @@ function handleProof(req: Request, res: Response) {
   if (hider.caughtAt) return fail(409, "hider_caught");
   if (!req.file) return fail(400, "photo_required");
   if (!Number.isFinite(objectiveIndex) || objectiveIndex !== hider.objectiveIndex) return fail(409, "objective_changed");
-  const objective = hider.route[objectiveIndex];
+  const alternate = hider.alternates?.[objectiveIndex];
+  const objective = alternate && req.body.objectiveId === alternate.id ? alternate : hider.route[objectiveIndex];
   if (!objective) return fail(409, "no_current_objective");
 
   const proofId = path.basename(req.file.filename, path.extname(req.file.filename));
@@ -183,6 +184,8 @@ function handleProof(req: Request, res: Response) {
 
   saveState();
   io.emit("proof_accepted", { proof, hiderId: playerId });
+  const unlocked = hider.alternates?.[hider.objectiveIndex];
+  if (unlocked) io.emit("alternate_unlocked", { hiderId: playerId, hiderName: player.name, objectiveIndex: hider.objectiveIndex, objective: unlocked });
   if (Object.values(game.hiders).every(h => h.caughtAt || h.objectiveIndex >= h.route.length)) finishGame("objectives_complete");
   res.json({ ok: true, proof, nextObjectiveIndex: hider.objectiveIndex, allDone: hider.objectiveIndex >= hider.route.length });
 }
@@ -347,8 +350,9 @@ io.on("connection", socket => {
     if (state.config.sameRouteForAll) {
       const result = generateRoute(state.config);
       if ("error" in result) return ack({ ok: false, error: result.error });
+      const alternates = generateAlternates(state.config, result.route, new Set(result.route.map(o => o.id)));
       for (const player of hiders) {
-        gameHiders[player.id] = { playerId: player.id, name: player.name, route: result.route, objectiveIndex: 0, caughtAt: null, becameSeeker: false, proofs: [] };
+        gameHiders[player.id] = { playerId: player.id, name: player.name, route: result.route, objectiveIndex: 0, caughtAt: null, becameSeeker: false, proofs: [], alternates };
       }
     } else {
       const usedIds = new Set<string>();
@@ -356,7 +360,9 @@ io.on("connection", socket => {
         const result = generateRoute(state.config, usedIds);
         if ("error" in result) return ack({ ok: false, error: result.error });
         for (const objective of result.route) usedIds.add(objective.id);
-        gameHiders[player.id] = { playerId: player.id, name: player.name, route: result.route, objectiveIndex: 0, caughtAt: null, becameSeeker: false, proofs: [] };
+        const alternates = generateAlternates(state.config, result.route, usedIds);
+        for (const objective of Object.values(alternates)) usedIds.add(objective.id);
+        gameHiders[player.id] = { playerId: player.id, name: player.name, route: result.route, objectiveIndex: 0, caughtAt: null, becameSeeker: false, proofs: [], alternates };
       }
     }
     const game: GameState = {
@@ -508,6 +514,7 @@ function hiderStatusPayload(hider: HiderRunState, secondsRemaining: number) {
   return {
     objectiveIndex: hider.objectiveIndex,
     objective: hider.route[hider.objectiveIndex] || null,
+    alternateObjective: hider.alternates?.[hider.objectiveIndex] ?? null,
     totalObjectives: hider.route.length,
     secondsRemaining,
     allDone: hider.objectiveIndex >= hider.route.length,
@@ -527,7 +534,10 @@ function seekerStatusPayload(game: GameState, secondsRemaining: number) {
         progress: hider.route.map((_o, index) => ({
           index,
           status: routeStatusForHider(hider, index),
-          completedAt: completedAtForHider(hider, index, game.startedAt)
+          completedAt: completedAtForHider(hider, index, game.startedAt),
+          // Hidden until the hider reaches the stage, so seekers learn of it when it's unlocked.
+          alternate: index <= hider.objectiveIndex ? hider.alternates?.[index] ?? null : null,
+          completedObjectiveId: hider.proofs.find(p => p.objectiveIndex === index)?.objective.id ?? null
         }))
       })),
     secondsRemaining,

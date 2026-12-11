@@ -51,3 +51,30 @@ export function generateRoute(config: GameConfig, excludeIds?: Set<string>): Rou
   if (!dfs(center, 0)) return { error: "route_generation_failed" };
   return { route };
 }
+
+// Every two completed objectives earn the hider an alternate for the next stage (route indexes
+// 2, 4, ...): a different real place they may prove instead of the set one. It is spaced like the
+// objective it stands in for — within [minDistanceM, maxDistanceM] of both the previous and the
+// next route objective — so the rest of the route holds whichever one the hider picks. A stage
+// with no such place gets no alternate.
+export function generateAlternates(config: GameConfig, route: Objective[], excludeIds: Set<string>): Record<number, Objective> {
+  const center: LngLat = [config.centerLng, config.centerLat];
+  const pool = objectivesNear(center, config.radiusM, config.categories).filter(o => !excludeIds.has(o.id));
+  const inBand = (a: LngLat, b: LngLat) => {
+    const d = distanceMeters(a, b);
+    return d >= config.minDistanceM && d <= config.maxDistanceM;
+  };
+  const alternates: Record<number, Objective> = {};
+  const used = new Set<string>();
+  for (let index = 2; index < route.length; index += 2) {
+    const next = route[index + 1];
+    const candidates = pool.filter(o => !used.has(o.id)
+      && inBand(route[index - 1].coordinates, o.coordinates)
+      && (!next || inBand(o.coordinates, next.coordinates)));
+    if (!candidates.length) continue;
+    const pick = candidates[Math.floor(Math.random() * candidates.length)];
+    alternates[index] = pick;
+    used.add(pick.id);
+  }
+  return alternates;
+}

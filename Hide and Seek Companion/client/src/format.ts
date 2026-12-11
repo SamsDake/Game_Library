@@ -1,3 +1,5 @@
+import type { SeekerRouteProgress } from "@shared/types";
+
 export function formatTime(seconds: number) {
   const s = Math.max(0, Math.floor(seconds));
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
@@ -23,4 +25,14 @@ export function hiderColor(hiderId: string): string {
     hiderColorAssignments.set(hiderId, color);
   }
   return color;
+}
+
+export type StageObjectiveStatus = SeekerRouteProgress["status"] | "skipped";
+
+// Status of one of a stage's objectives (route objective or its alternate): once the stage is
+// completed, the objective the hider didn't prove is "skipped".
+export function stageObjectiveStatus(progress: SeekerRouteProgress | undefined, objectiveId: string): StageObjectiveStatus {
+  if (!progress) return "upcoming";
+  if (progress.status === "completed" && progress.completedObjectiveId && progress.completedObjectiveId !== objectiveId) return "skipped";
+  return progress.status;
 }
