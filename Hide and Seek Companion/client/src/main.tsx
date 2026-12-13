@@ -18,6 +18,7 @@ import type {
   ProofAcceptedPayload,
   ProofRecord,
   Role,
+  RoutePreview,
   SeekerStatusPayload
 } from "@shared/types";
 import { Lobby } from "./screens/Lobby";
@@ -239,7 +240,7 @@ function App() {
       setAmAdmin(!!ack.isAdmin);
       if (ack.isAdmin && payload.adminPin) {
         adminPinRef.current = payload.adminPin;
-        setAdminReturnScreen("lobby");
+        setMessage("");
         setScreen("admin-panel");
       }
     });
@@ -318,9 +319,21 @@ function App() {
     });
   }
 
-  function startGame() {
-    socket.emit("admin_start_game", {}, (ack: { ok: boolean; error?: string }) => {
-      if (!ack.ok) setMessage(`Could not start game: ${startErrorText(ack.error || "unknown")}`);
+  function previewRoutes(): Promise<RoutePreview> {
+    setMessage("");
+    return new Promise((resolve, reject) => {
+      socket.timeout(8000).emit("admin_preview_routes", {}, (err: Error | null, ack?: { ok: boolean; error?: string; preview?: RoutePreview }) => {
+        if (err) reject(new Error("The server did not respond."));
+        else if (!ack?.ok || !ack.preview) reject(new Error(startErrorText(ack?.error || "unknown")));
+        else resolve(ack.preview);
+      });
+    });
+  }
+
+  function startGame(previewId?: string) {
+    socket.timeout(8000).emit("admin_start_game", { previewId }, (err: Error | null, ack?: { ok: boolean; error?: string }) => {
+      if (err || !ack?.ok) setMessage(`Could not start game: ${err ? "the server did not respond" : startErrorText(ack?.error || "unknown")}`);
+      else setMessage("");
     });
   }
 
@@ -356,14 +369,16 @@ function App() {
   }
 
   function playAgain() {
-    socket.emit("admin_reset", {}, (ack: { ok: boolean; error?: string }) => {
-      if (!ack.ok) setMessage(`Reset failed: ${ack.error || "unknown"}`);
+    socket.timeout(8000).emit("admin_reset", {}, (err: Error | null, ack: { ok: boolean; error?: string }) => {
+      if (err || !ack?.ok) setMessage(`Reset failed: ${err ? "no response from the server" : ack?.error || "unknown"}`);
+      else setMessage("");
     });
   }
 
   function openAdminPanel() {
+    setMessage("");
     setAdminReturnScreen(screen);
-    setScreen("admin-panel");
+    setScreen(amAdmin ? "admin-panel" : "admin-lock");
   }
 
   function endGame() {
@@ -379,8 +394,8 @@ function App() {
     });
   }
 
-  if (screen === "admin-lock") return <AdminLock message={message} onSubmit={submitAdminPin} onBack={() => setScreen("lobby")} />;
-  if (screen === "admin-panel" && config) return <AdminPanel config={config} estimate={estimate} roster={roster} message={message} onUpdateConfig={updateConfig} onStartGame={startGame} onBack={() => setScreen(adminReturnScreen)} onResetAll={playAgain} onRemoveInactive={removeInactive} />;
+  if (screen === "admin-lock") return <AdminLock message={message} onSubmit={submitAdminPin} onBack={() => setScreen(adminReturnScreen)} />;
+  if (screen === "admin-panel" && config) return <AdminPanel config={config} estimate={estimate} roster={roster} message={message} phase={phase} onUpdateConfig={updateConfig} onPreviewRoutes={previewRoutes} onStartGame={startGame} onBack={() => setScreen(adminReturnScreen)} onResetAll={playAgain} onRemoveInactive={removeInactive} />;
   if (screen === "countdown") return <Countdown secondsRemaining={countdownSeconds} />;
   if (screen === "hider" && hiderStatus) return <HiderTerminal name={name} status={hiderStatus} message={message} isAdmin={amAdmin} onSubmitProof={submitProof} onCaught={confirmCaught} onEndGame={endGame} onOpenAdmin={openAdminPanel} onBackToLobby={backToLobby} />;
   if (screen === "seeker" && seekerStatus) return <SeekerTerminal name={name} status={seekerStatus} message={message} isAdmin={amAdmin} onEndGame={endGame} onOpenAdmin={openAdminPanel} onBackToLobby={backToLobby} />;
@@ -390,7 +405,7 @@ function App() {
     <div className="glow" />
     <div className="screen center-wrap"><div className="mono">Opening terminal…</div></div>
   </div>;
-  if (screen === "end" && gameOverPayload) return <GameEnd endReason={gameOverPayload.endReason} stats={gameOverPayload.stats} gallery={gameOverPayload.gallery} isAdmin={amAdmin} onPlayAgain={playAgain} />;
+  if (screen === "end" && gameOverPayload) return <GameEnd endReason={gameOverPayload.endReason} stats={gameOverPayload.stats} gallery={gameOverPayload.gallery} message={message} isAdmin={amAdmin} onPlayAgain={playAgain} onOpenAdmin={openAdminPanel} onBackToLobby={backToLobby} />;
   return <Lobby
     name={name}
     onNameChange={onNameChange}
@@ -401,12 +416,13 @@ function App() {
     isAdmin={amAdmin}
     gameInProgress={gameInProgress}
     gameActive={gameActive}
+    gameEnded={phase === "ended"}
     canResume={canResume}
     message={message}
     onSelectRole={selectRole}
     onToggleReady={toggleReady}
-    onStartGame={startGame}
-    onOpenAdmin={() => setScreen("admin-lock")}
+    onStartGame={() => startGame()}
+    onOpenAdmin={openAdminPanel}
     onResumeGame={resumeGame}
     onClaimPlayer={claimPlayer}
   />;
@@ -419,6 +435,7 @@ function startErrorText(error: string) {
     no_poi_data_for_region: "no preloaded map data for this location (only United Kingdom and France are preloaded)",
     not_enough_objectives: "not enough real places nearby for the requested objective count",
     route_generation_failed: "could not fit the objective count within the spacing limits — loosen spacing, widen the radius, or add categories",
+    route_preview_stale: "the route preview expired. Preview the routes again before starting",
     admin_required: "admin access required"
   };
   return labels[error] || error;

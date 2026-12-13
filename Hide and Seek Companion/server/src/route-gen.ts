@@ -4,6 +4,23 @@ import { objectivesNear } from "./poi-index";
 
 export type RouteGenResult = { route: Objective[] } | { error: "not_enough_objectives" | "route_generation_failed" };
 
+type PlannedRoute = { route: Objective[]; alternates: Record<number, Objective> };
+
+export function planRoutes(config: GameConfig, hiderCount: number): { routes: PlannedRoute[] } | Extract<RouteGenResult, { error: string }> {
+  const routes: PlannedRoute[] = [];
+  const usedIds = new Set<string>();
+  const count = config.sameRouteForAll ? 1 : hiderCount;
+  for (let i = 0; i < count; i++) {
+    const result = generateRoute(config, usedIds);
+    if ("error" in result) return result;
+    for (const objective of result.route) usedIds.add(objective.id);
+    const alternates = generateAlternates(config, result.route, usedIds);
+    for (const objective of Object.values(alternates)) usedIds.add(objective.id);
+    routes.push({ route: result.route, alternates });
+  }
+  return { routes };
+}
+
 // Backtracking depth-first search: at each step try the in-band candidates in random order
 // (preferred category first), and on a dead end back up and try a different branch — so a
 // full-length route respecting [minDistanceM, maxDistanceM] between consecutive objectives

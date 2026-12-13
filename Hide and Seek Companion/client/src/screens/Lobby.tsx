@@ -1,6 +1,6 @@
 import type { PlayerPublic, Role } from "@shared/types";
 
-export function Lobby({ name, onNameChange, roster, myPlayerId, myRole, myReady, isAdmin, gameInProgress, gameActive, canResume, message, onSelectRole, onToggleReady, onStartGame, onOpenAdmin, onResumeGame, onClaimPlayer }: {
+export function Lobby({ name, onNameChange, roster, myPlayerId, myRole, myReady, isAdmin, gameInProgress, gameActive, gameEnded, canResume, message, onSelectRole, onToggleReady, onStartGame, onOpenAdmin, onResumeGame, onClaimPlayer }: {
   name: string;
   onNameChange: (name: string) => void;
   roster: PlayerPublic[];
@@ -10,6 +10,7 @@ export function Lobby({ name, onNameChange, roster, myPlayerId, myRole, myReady,
   isAdmin: boolean;
   gameInProgress: boolean;
   gameActive: boolean;
+  gameEnded: boolean;
   canResume: boolean;
   message: string;
   onSelectRole: (role: "HIDE" | "SEEK") => void;
@@ -30,7 +31,7 @@ export function Lobby({ name, onNameChange, roster, myPlayerId, myRole, myReady,
         <p className="lobby-sub">Choose your role, ready up, and wait for the countdown.</p>
       </div>
       {message && <div className="notice">{message}</div>}
-      {gameInProgress && <div className="notice">{gameActive ? "A game is in progress. Tap a player's name below to open their terminal." : "A game is already in progress. Wait for it to finish."}</div>}
+      {gameInProgress && <div className="notice">{gameEnded ? "The game has ended. An admin can reopen the lobby." : gameActive ? "A game is in progress. Tap a player's name below to open their terminal." : "The game is about to start."}</div>}
       <input className="name-input" type="text" placeholder="Your name" maxLength={18} value={name}
         onChange={e => onNameChange(e.target.value)} />
       {!gameInProgress && <div className="role-picker">
@@ -71,7 +72,7 @@ export function Lobby({ name, onNameChange, roster, myPlayerId, myRole, myReady,
           {isAdmin && <button className="btn btn-primary" onClick={onStartGame}>Start Game</button>}
         </div>
       </div>}
-      {!isAdmin && <button className="admin-link" onClick={onOpenAdmin}>Admin</button>}
+      <button className="admin-link" onClick={onOpenAdmin}>Admin</button>
     </div>
   </div>;
 }

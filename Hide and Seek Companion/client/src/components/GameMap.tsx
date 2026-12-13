@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import type { LngLat, Objective, SeekerRouteView } from "@shared/types";
+import type { LngLat, Objective, RoutePreview, SeekerRouteView } from "@shared/types";
 import { hiderColor, stageObjectiveStatus } from "../format";
 import type { StageObjectiveStatus } from "../format";
 
@@ -14,6 +14,7 @@ type AdminProps = {
   center: LngLat;
   radiusM: number;
   onCenterChange: (center: LngLat) => void;
+  previewRoutes?: RoutePreview["routes"];
 };
 type HiderProps = { mode: "hider"; objective: Objective | null; myLocation?: LngLat | null };
 type SeekerProps = {
@@ -21,6 +22,8 @@ type SeekerProps = {
   hidersRoutes: SeekerRouteView[];
   focusOn?: LngLat | null;
   myLocation?: LngLat | null;
+  followedHiderId?: string;
+  followClue?: LngLat;
 };
 type Props = AdminProps | HiderProps | SeekerProps;
 
@@ -59,6 +62,18 @@ export function GameMap(props: Props) {
       const circle = L.circle([current.center[1], current.center[0]], {
         radius: current.radiusM, color: "#2fd4a5", fillColor: "#2fd4a5", fillOpacity: 0.12, weight: 2
       }).addTo(map);
+      const previewLayer = L.layerGroup().addTo(map);
+      current.previewRoutes?.forEach(({ stops }, routeIndex) => {
+        const color = hiderColor(`preview-${routeIndex}`);
+        const points = stops.map(({ objective }) => L.latLng(objective.coordinates[1], objective.coordinates[0]));
+        L.polyline([marker.getLatLng(), ...points], { color, dashArray: "4,6", interactive: false }).addTo(previewLayer);
+        points.forEach((point, index) => {
+          const label = document.createElement("span");
+          label.textContent = `${index + 1}. ${stops[index].objective.name}`;
+          L.circleMarker(point, { radius: 7, color, fillOpacity: 0.8, bubblingMouseEvents: false })
+            .bindTooltip(label).addTo(previewLayer);
+        });
+      });
       marker.on("drag", e => circle.setLatLng((e.target as L.Marker).getLatLng()));
       marker.on("dragend", e => {
         const p = (e.target as L.Marker).getLatLng();
@@ -77,6 +92,7 @@ export function GameMap(props: Props) {
         map.off("click", clickHandler);
         marker.remove();
         circle.remove();
+        previewLayer.remove();
       };
     }
 
@@ -99,7 +115,8 @@ export function GameMap(props: Props) {
       for (const hiderRoute of current.hidersRoutes) {
         const latlngs = hiderRoute.route.map(o => [o.coordinates[1], o.coordinates[0]] as [number, number]);
         allLatlngs.push(...latlngs);
-        if (latlngs.length > 1) L.polyline(latlngs, { color: hiderColor(hiderRoute.hiderId), weight: 2, dashArray: "4,6", opacity: 0.6 }).addTo(layer);
+        const dim = current.followedHiderId && current.followedHiderId !== hiderRoute.hiderId;
+        if (latlngs.length > 1) L.polyline(latlngs, { color: hiderColor(hiderRoute.hiderId), weight: dim ? 2 : 3, dashArray: "4,6", opacity: dim ? 0.18 : 0.7 }).addTo(layer);
       }
       // Markers are deduped by objective id across hiders, keeping the most-advanced status seen
       // (relevant in "same route for all" mode, where every hider references the same objectives).
@@ -107,38 +124,55 @@ export function GameMap(props: Props) {
       // ring when it uniquely belongs to one hider (individual-routes mode) — in shared mode every
       // objective belongs to everyone, so a single ring color wouldn't mean anything.
       // Unlocked alternates are merged in the same way, flagged so they draw as alternate pins.
-      const merged = new Map<string, { objective: Objective; status: StageObjectiveStatus; index: number; owners: Set<string>; alt: boolean }>();
-      const addPin = (hiderId: string, o: Objective, status: StageObjectiveStatus, index: number, alt: boolean) => {
+      const merged = new Map<string, { objective: Objective; status: StageObjectiveStatus; index: number; owners: Set<string>; alt: boolean; bearing?: number | null }>();
+      const addPin = (hiderId: string, o: Objective, status: StageObjectiveStatus, index: number, alt: boolean, bearing?: number | null) => {
         const existing = merged.get(o.id);
-        if (!existing) merged.set(o.id, { objective: o, status, index, owners: new Set([hiderId]), alt });
-        else {
-          existing.owners.add(hiderId);
+        const owners = existing?.owners ?? new Set<string>();
+        const wasFollowed = !!current.followedHiderId && owners.has(current.followedHiderId);
+        owners.add(hiderId);
+        if (!existing || hiderId === current.followedHiderId) merged.set(o.id, { objective: o, status, index, owners, alt, bearing });
+        else if (!wasFollowed) {
+          existing.bearing ??= bearing;
           if (STATUS_RANK[status] > STATUS_RANK[existing.status]) { existing.status = status; existing.index = index; }
         }
       };
       for (const hiderRoute of current.hidersRoutes) {
         hiderRoute.route.forEach((o, i) => {
           const progress = hiderRoute.progress[i];
-          addPin(hiderRoute.hiderId, o, stageObjectiveStatus(progress, o.id), i, false);
-          if (progress?.alternate) addPin(hiderRoute.hiderId, progress.alternate, stageObjectiveStatus(progress, progress.alternate.id), i, true);
+          addPin(hiderRoute.hiderId, o, stageObjectiveStatus(progress, o.id), i, false, progress?.nextObjectiveBearings?.primary);
+          if (progress?.alternate) addPin(hiderRoute.hiderId, progress.alternate, stageObjectiveStatus(progress, progress.alternate.id), i, true, progress.nextObjectiveBearings?.alternate);
         });
       }
-      for (const { objective: o, status, index, owners, alt } of merged.values()) {
-        const ring = owners.size === 1 ? `border: 3px ${alt ? "dashed" : "solid"} ${hiderColor([...owners][0])};` : "";
+      for (const { objective: o, status, index, owners, alt, bearing } of merged.values()) {
+        const followed = !!current.followedHiderId && owners.has(current.followedHiderId);
+        const owner = followed ? current.followedHiderId : owners.size === 1 ? [...owners][0] : undefined;
+        const ring = owner ? `border: 3px ${alt ? "dashed" : "solid"} ${hiderColor(owner)};` : "";
         const label = `${index + 1}${alt ? "*" : ""}`;
         const pinClass = status === "in_progress" ? "current" : status === "skipped" ? "skipped" : "upcoming";
         const html = status === "completed" ? `<div class="pin pin-done" style="${ring}">&#10003;</div>` : `<div class="pin pin-${pinClass}${alt ? " pin-alt" : ""}" style="${ring}">${label}</div>`;
-        const icon = L.divIcon({ className: "", html, iconSize: [34, 34], iconAnchor: [17, 17] });
-        L.marker([o.coordinates[1], o.coordinates[0]], { icon }).addTo(layer)
+        const arrow = bearing == null ? "" : `<span class="pin-compass" aria-hidden="true" style="transform: rotate(${bearing}deg)"></span>`;
+        const icon = L.divIcon({ className: "", html: html + arrow, iconSize: [34, 34], iconAnchor: [17, 17] });
+        L.marker([o.coordinates[1], o.coordinates[0]], {
+          icon,
+          opacity: current.followedHiderId && !followed ? 0.28 : 1,
+          zIndexOffset: followed ? 500 : 0
+        }).addTo(layer)
           .on("click", () => map.flyTo([o.coordinates[1], o.coordinates[0]], 16));
       }
       addMyLocationMarker(layer, current.myLocation);
-      if (allLatlngs.length) map.fitBounds(allLatlngs, { padding: [40, 40] });
+      if (!current.followClue && allLatlngs.length) map.fitBounds(allLatlngs, { padding: [40, 40], maxZoom: 16 });
       setTimeout(() => map.invalidateSize(), 200);
       return () => layer.remove();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [signature]);
+
+  const followedHiderId = props.mode === "seeker" ? props.followedHiderId : undefined;
+  const [clueLng, clueLat] = props.mode === "seeker" ? props.followClue ?? [] : [];
+  useEffect(() => {
+    const map = mapRef.current;
+    if (map && clueLat != null && clueLng != null) map.setView([clueLat, clueLng], 16);
+  }, [followedHiderId, clueLat, clueLng]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -157,7 +191,7 @@ function addMyLocationMarker(layer: L.LayerGroup, location: LngLat | null | unde
 }
 
 function drawSignature(props: Props): string {
-  if (props.mode === "admin") return JSON.stringify(["admin", props.center, props.radiusM]);
+  if (props.mode === "admin") return JSON.stringify(["admin", props.center, props.radiusM, props.previewRoutes]);
   if (props.mode === "hider") return JSON.stringify(["hider", props.objective?.id, props.objective?.coordinates, props.myLocation]);
-  return JSON.stringify(["seeker", props.hidersRoutes.map(hr => [hr.hiderId, hr.route.map(o => o.id), hr.progress.map(p => [p.status, p.alternate?.id, p.completedObjectiveId])]), props.myLocation]);
+  return JSON.stringify(["seeker", props.followedHiderId, props.hidersRoutes.map(hr => [hr.hiderId, hr.route.map(o => o.id), hr.progress.map(p => [p.status, p.alternate?.id, p.completedObjectiveId, p.nextObjectiveBearings])]), props.myLocation]);
 }

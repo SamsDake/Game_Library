@@ -2,6 +2,17 @@ import type { LngLat } from "../../shared/types";
 
 const EARTH_RADIUS_M = 6371000;
 
+export function objectiveBearing([fromLng, fromLat]: LngLat, [toLng, toLat]: LngLat): number | null {
+  if (fromLng === toLng && fromLat === toLat) return null;
+  const radians = Math.PI / 180;
+  const longitudeDelta = (toLng - fromLng) * radians;
+  const origin = fromLat * radians;
+  const destination = toLat * radians;
+  const east = Math.sin(longitudeDelta) * Math.cos(destination);
+  const north = Math.cos(origin) * Math.sin(destination) - Math.sin(origin) * Math.cos(destination) * Math.cos(longitudeDelta);
+  return (Math.atan2(east, north) / radians + 360) % 360;
+}
+
 export function distanceMeters(a: LngLat, b: LngLat): number {
   const toRad = Math.PI / 180;
   const p1 = a[1] * toRad;

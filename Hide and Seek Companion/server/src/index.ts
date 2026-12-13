@@ -17,13 +17,16 @@ import type {
   PlayerInternal,
   PlayerPublic,
   ProofRecord,
+  RoutePreview,
   SelectRolePayload,
   SetReadyPayload
 } from "../../shared/types";
 import { OBJECTIVE_CATEGORIES } from "../../shared/poi-categories";
 import { StateStore } from "./state-store";
 import { estimateAvailable, loadedRegions, loadRegions } from "./poi-index";
-import { generateAlternates, generateRoute } from "./route-gen";
+import { planRoutes } from "./route-gen";
+import { distanceMeters } from "./geo";
+import { seekerStatusPayload } from "./seeker-status";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../..");
@@ -47,7 +50,9 @@ const DEFAULT_CONFIG: GameConfig = {
   maxDistanceM: 900,
   totalMinutes: 30,
   categories: [...OBJECTIVE_CATEGORIES],
-  sameRouteForAll: true
+  sameRouteForAll: true,
+  revealObjectivesTogether: false,
+  seekerCompass: false
 };
 
 const initialState = (): AppState => ({
@@ -65,12 +70,22 @@ const server = http.createServer(app);
 const io = new Server(server, { maxHttpBufferSize: 15 * 1024 * 1024, cors: { origin: true } });
 
 let countdownInterval: NodeJS.Timeout | null = null;
+const proofUploadGames = new WeakMap<Request, string>();
 
 const storage = multer.diskStorage({
-  destination(_req, _file, cb) {
-    const gameId = state.game?.id || "pending";
+  destination(req, _file, cb) {
+    const gameId = proofUploadGames.get(req);
+    if (!gameId || state.game?.id !== gameId || state.game.phase !== "active") {
+      cb(new Error("game_not_active"), "");
+      return;
+    }
     const dir = path.join(UPLOAD_DIR, gameId);
-    fs.mkdirSync(dir, { recursive: true });
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch (err) {
+      cb(err as Error, "");
+      return;
+    }
     cb(null, dir);
   },
   filename(_req, file, cb) {
@@ -112,7 +127,18 @@ app.use((req, _res, next) => {
   next();
 });
 app.use(express.json());
-app.use("/uploads", express.static(UPLOAD_DIR));
+app.get("/uploads/:gameId/:filename", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (state.game?.phase !== "active" || req.params.gameId !== state.game.id
+    || !/^proof_[a-z0-9]+_[a-z0-9]+\.(?:jpe?g|png|webp|heic|heif)$/.test(req.params.filename)) {
+    res.sendStatus(404);
+    return;
+  }
+  res.sendFile(req.params.filename, { root: path.join(UPLOAD_DIR, state.game.id), cacheControl: false }, err => {
+    if (err && !res.headersSent) res.sendStatus(404);
+  });
+});
+app.use("/uploads", (_req, res) => res.sendStatus(404));
 
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, phase: state.phase, players: Object.keys(state.players).length, preloadedRegions: loadedRegions() });
@@ -132,8 +158,18 @@ app.get("/api/objectives/estimate", (req: Request, res: Response) => {
 });
 
 app.post("/api/proofs", (req, res) => {
+  const game = state.game;
+  if (!game || game.phase !== "active") {
+    res.status(409).json({ ok: false, error: "game_not_active" });
+    return;
+  }
+  proofUploadGames.set(req, game.id);
   uploadProofPhoto(req, res, err => {
     if (err) {
+      if (err instanceof Error && err.message === "game_not_active") {
+        res.status(409).json({ ok: false, error: "game_not_active" });
+        return;
+      }
       const error = err instanceof multer.MulterError
         ? (err.code === "LIMIT_FILE_SIZE" ? "photo_too_large" : "invalid_photo")
         : err instanceof Error && err.message === "invalid_photo_type"
@@ -142,11 +178,11 @@ app.post("/api/proofs", (req, res) => {
       res.status(400).json({ ok: false, error });
       return;
     }
-    handleProof(req, res);
+    handleProof(req, res, game.id);
   });
 });
 
-function handleProof(req: Request, res: Response) {
+function handleProof(req: Request, res: Response, uploadGameId: string) {
   const { playerId, playerSecret } = req.body;
   const objectiveIndex = Number(req.body.objectiveIndex);
   const player = state.players[playerId];
@@ -158,7 +194,7 @@ function handleProof(req: Request, res: Response) {
     res.status(status).json({ ok: false, error });
   };
 
-  if (!game || game.phase !== "active") return fail(409, "game_not_active");
+  if (!game || game.phase !== "active" || game.id !== uploadGameId) return fail(409, "game_not_active");
   if (!player || player.role !== "HIDE" || player.secret !== playerSecret) return fail(403, "invalid_player");
   if (!hider) return fail(404, "hider_not_found");
   if (hider.caughtAt) return fail(409, "hider_caught");
@@ -187,10 +223,12 @@ function handleProof(req: Request, res: Response) {
   const unlocked = hider.alternates?.[hider.objectiveIndex];
   if (unlocked) io.emit("alternate_unlocked", { hiderId: playerId, hiderName: player.name, objectiveIndex: hider.objectiveIndex, objective: unlocked });
   finishIfAllHidersDone(game);
+  gameTick();
   res.json({ ok: true, proof, nextObjectiveIndex: hider.objectiveIndex, allDone: hider.objectiveIndex >= hider.route.length });
 }
 
 io.on("connection", socket => {
+  let preview: { id: string; config: string; hiderIds: string[]; routes: PlannedRoutes } | null = null;
   socket.emit("lobby_update", lobbyPayload());
   // Handlers reply through their second argument. A client that sends something other than an
   // ack callback there would otherwise make the reply throw and stop the server.
@@ -257,7 +295,9 @@ io.on("connection", socket => {
     saveState();
     broadcastLobby();
     ack({ ok: true, playerId: player.id, playerSecret: player.secret, role: player.role, isAdmin: authenticatedAdmin });
-    if (state.game?.endReason && state.phase === "ended") socket.emit("game_over", gameOverPayload(state.game, state.game.endReason));
+    if (role !== "ADMIN" && state.game?.endReason && state.phase === "ended") {
+      socket.emit("game_over", gameOverPayload(state.game, state.game.endReason));
+    }
   });
 
   socket.on("select_role", (payload: SelectRolePayload, ack = noop) => {
@@ -333,53 +373,57 @@ io.on("connection", socket => {
     ack({ ok: true, config: state.config, estimate });
   });
 
-  socket.on("admin_start_game", (_payload = {}, ack = noop) => {
+  socket.on("admin_preview_routes", (_payload = {}, ack = noop) => {
     if (!requireAdmin(socket, ack)) return;
     if (state.phase !== "lobby") return ack({ ok: false, error: "game_already_active" });
-    // Deliberately not calling removeOfflinePlayers() here: a player who already picked a role
-    // and readied up but is momentarily disconnected (dead phone, dropped signal) should still be
-    // included in the game so their terminal can be claimed/resumed later — not silently dropped.
-    let hiders = Object.values(state.players).filter(p => p.role === "HIDE");
-    let seekers = Object.values(state.players).filter(p => p.role === "SEEK");
-    // Let the requesting admin fill whichever single role is missing and ready up,
-    // so a 2-person lobby (admin + one other player) can start a game. Only a
-    // candidate at this point — the role is committed after every validation
-    // below passes, so a failed start doesn't leave the admin converted into a
-    // ready player.
-    const adminPlayer = state.players[socket.data.playerId];
-    let adminFill: "HIDE" | "SEEK" | null = null;
-    if (adminPlayer && !hiders.length && seekers.length) {
-      adminFill = "HIDE";
-      hiders = [adminPlayer];
-    } else if (adminPlayer && !seekers.length && hiders.length) {
-      adminFill = "SEEK";
-      seekers = [adminPlayer];
-    }
+    preview = null;
+    const { hiders } = startingPlayers(socket.data.playerId);
+    const config = state.config;
+    const result = planGameRoutes(config, Math.max(1, hiders.length));
+    if ("error" in result) return ack({ ok: false, error: result.error });
+
+    const previewId = hiders.length ? id("preview") : null;
+    if (previewId) preview = { id: previewId, config: JSON.stringify(config), hiderIds: hiders.map(player => player.id), routes: result.routes };
+    const routePreview: RoutePreview = {
+      id: previewId,
+      routes: result.routes.map(({ route, alternates }, index) => ({
+        hiderName: config.sameRouteForAll ? null : hiders[index]?.name ?? null,
+        stops: route.map((objective, stop) => ({
+          objective,
+          distanceM: Math.round(distanceMeters(route[stop - 1]?.coordinates ?? [config.centerLng, config.centerLat], objective.coordinates)),
+          alternate: alternates[stop] ?? null
+        }))
+      }))
+    };
+    ack({ ok: true, preview: routePreview });
+  });
+
+  socket.on("admin_start_game", (payload: { previewId?: string } = {}, ack = noop) => {
+    if (!requireAdmin(socket, ack)) return;
+    if (state.phase !== "lobby") return ack({ ok: false, error: "game_already_active" });
+    const { hiders, seekers, adminPlayer, adminFill } = startingPlayers(socket.data.playerId);
     if (!hiders.length || !seekers.length) return ack({ ok: false, error: "need_hider_and_seeker" });
     const connectedNonAdmins = Object.values(state.players).filter(p => p.role !== "ADMIN" && p.online);
     const notReady = connectedNonAdmins.some(p => !p.role || !p.ready);
     if (notReady) return ack({ ok: false, error: "not_all_ready" });
-    if (!loadedRegions().length) return ack({ ok: false, error: "no_poi_data_for_region" });
-
-    const gameHiders: Record<string, HiderRunState> = {};
-    if (state.config.sameRouteForAll) {
-      const result = generateRoute(state.config);
-      if ("error" in result) return ack({ ok: false, error: result.error });
-      const alternates = generateAlternates(state.config, result.route, new Set(result.route.map(o => o.id)));
-      for (const player of hiders) {
-        gameHiders[player.id] = { playerId: player.id, name: player.name, route: result.route, objectiveIndex: 0, caughtAt: null, becameSeeker: false, proofs: [], alternates };
+    const previewId = payload?.previewId;
+    let routes: PlannedRoutes;
+    if (previewId) {
+      if (!preview || preview.id !== previewId || preview.config !== JSON.stringify(state.config) || preview.hiderIds.length !== hiders.length
+        || !hiders.every((player, index) => player.id === preview?.hiderIds[index])) {
+        return ack({ ok: false, error: "route_preview_stale" });
       }
+      routes = preview.routes;
     } else {
-      const usedIds = new Set<string>();
-      for (const player of hiders) {
-        const result = generateRoute(state.config, usedIds);
-        if ("error" in result) return ack({ ok: false, error: result.error });
-        for (const objective of result.route) usedIds.add(objective.id);
-        const alternates = generateAlternates(state.config, result.route, usedIds);
-        for (const objective of Object.values(alternates)) usedIds.add(objective.id);
-        gameHiders[player.id] = { playerId: player.id, name: player.name, route: result.route, objectiveIndex: 0, caughtAt: null, becameSeeker: false, proofs: [], alternates };
-      }
+      const result = planGameRoutes(state.config, hiders.length);
+      if ("error" in result) return ack({ ok: false, error: result.error });
+      routes = result.routes;
     }
+    const gameHiders: GameState["hiders"] = Object.fromEntries(hiders.map((player, index) => {
+      const { route, alternates } = routes[state.config.sameRouteForAll ? 0 : index];
+      return [player.id, { playerId: player.id, name: player.name, route, objectiveIndex: 0, caughtAt: null, becameSeeker: false, proofs: [], alternates }];
+    }));
+    preview = null;
     const game: GameState = {
       id: id("game"),
       phase: "countdown",
@@ -441,6 +485,7 @@ io.on("connection", socket => {
     stopCountdown();
     state.phase = "lobby";
     state.game = null;
+    cleanupProofPhotos();
     removeOfflinePlayers(true);
     for (const player of Object.values(state.players)) {
       player.role = player.sockets.some(id => io.sockets.sockets.get(id)?.data.isAdmin) ? "ADMIN" : null;
@@ -470,6 +515,31 @@ io.on("connection", socket => {
   });
 });
 
+type PlannedRoutes = Extract<ReturnType<typeof planRoutes>, { routes: unknown }>["routes"];
+
+function planGameRoutes(config: GameConfig, hiderCount: number) {
+  if (!loadedRegions().length) return { error: "no_poi_data_for_region" };
+  return planRoutes(config, hiderCount);
+}
+
+function startingPlayers(adminId: string) {
+  // Include players who picked a role before disconnecting so they can still resume.
+  const players = Object.values(state.players);
+  const hiders = players.filter(player => player.role === "HIDE");
+  const seekers = players.filter(player => player.role === "SEEK");
+  const adminPlayer = state.players[adminId];
+  // The host can fill a missing role in a two-person round. Commit it only after validation.
+  let adminFill: "HIDE" | "SEEK" | null = null;
+  if (adminPlayer && !hiders.length && seekers.length) {
+    adminFill = "HIDE";
+    hiders.push(adminPlayer);
+  } else if (adminPlayer && !seekers.length && hiders.length) {
+    adminFill = "SEEK";
+    seekers.push(adminPlayer);
+  }
+  return { hiders, seekers, adminPlayer, adminFill };
+}
+
 function applyConfig(current: GameConfig, payload: AdminConfigPayload): GameConfig {
   const centerLat = clampNumber(payload.centerLat, current.centerLat, -90, 90);
   const centerLng = clampNumber(payload.centerLng, current.centerLng, -180, 180);
@@ -483,7 +553,9 @@ function applyConfig(current: GameConfig, payload: AdminConfigPayload): GameConf
   const categories = validCategories.length ? validCategories : current.categories;
   const objectiveCount = Math.round(clampNumber(payload.objectiveCount, current.objectiveCount, 3, 15));
   const sameRouteForAll = typeof payload.sameRouteForAll === "boolean" ? payload.sameRouteForAll : current.sameRouteForAll;
-  return { centerLat, centerLng, radiusM, minDistanceM, maxDistanceM, totalMinutes, categories, objectiveCount, sameRouteForAll };
+  const revealObjectivesTogether = typeof payload.revealObjectivesTogether === "boolean" ? payload.revealObjectivesTogether : current.revealObjectivesTogether ?? false;
+  const seekerCompass = typeof payload.seekerCompass === "boolean" ? payload.seekerCompass : current.seekerCompass ?? false;
+  return { centerLat, centerLng, radiusM, minDistanceM, maxDistanceM, totalMinutes, categories, objectiveCount, sameRouteForAll, revealObjectivesTogether, seekerCompass };
 }
 
 function startCountdown() {
@@ -538,28 +610,6 @@ function hiderStatusPayload(hider: HiderRunState, secondsRemaining: number) {
   };
 }
 
-function seekerStatusPayload(game: GameState, secondsRemaining: number) {
-  return {
-    routes: Object.values(game.hiders)
-      .filter(hider => !hider.caughtAt)
-      .map(hider => ({
-        hiderId: hider.playerId,
-        hiderName: hider.name,
-        route: hider.route,
-        progress: hider.route.map((_o, index) => ({
-          index,
-          status: routeStatusForHider(hider, index),
-          completedAt: completedAtForHider(hider, index, game.startedAt),
-          // Hidden until the hider reaches the stage, so seekers learn of it when it's unlocked.
-          alternate: index <= hider.objectiveIndex ? hider.alternates?.[index] ?? null : null,
-          completedObjectiveId: hider.proofs.find(p => p.objectiveIndex === index)?.objective.id ?? null
-        }))
-      })),
-    secondsRemaining,
-    startedAt: game.startedAt
-  };
-}
-
 function gameTick() {
   const game = state.game;
   if (!game || game.phase !== "active") return;
@@ -584,19 +634,6 @@ function gameTick() {
   }
 }
 
-function routeStatusForHider(hider: HiderRunState, index: number): "upcoming" | "in_progress" | "completed" {
-  if (hider.objectiveIndex > index) return "completed";
-  if (hider.objectiveIndex === index) return "in_progress";
-  return "upcoming";
-}
-
-// Seconds elapsed since game start when this hider's proof for `index` was submitted, not an epoch time.
-function completedAtForHider(hider: HiderRunState, index: number, startedAt: number | null): number | null {
-  const proof = hider.proofs.find(p => p.objectiveIndex === index);
-  if (!proof || !startedAt) return null;
-  return Math.round((proof.submittedAt - startedAt) / 1000);
-}
-
 function finishGame(endReason: "caught" | "time_up" | "admin_ended" | "objectives_complete") {
   const game = state.game;
   if (!game || game.phase === "ended") return;
@@ -604,6 +641,7 @@ function finishGame(endReason: "caught" | "time_up" | "admin_ended" | "objective
   game.endedAt = Date.now();
   game.endReason = endReason;
   state.phase = "ended";
+  cleanupProofPhotos();
   saveState();
   broadcastLobby();
   io.emit("game_over", gameOverPayload(game, endReason));
@@ -621,7 +659,25 @@ function gameOverPayload(game: GameState, endReason: NonNullable<GameState["endR
     totalObjectives: game.config.objectiveCount,
     elapsedSeconds: Math.max(0, Math.round(((game.endedAt || Date.now()) - (game.startedAt || game.endedAt || Date.now())) / 1000))
   };
-  return { endReason, stats, gallery: game.allProofs };
+  const gallery = game.allProofs.map(({ photoUrl, ...proof }) => proof);
+  return { endReason, stats, gallery };
+}
+
+function cleanupProofPhotos() {
+  const activeGameId = state.game?.phase === "active" ? state.game.id : null;
+  try {
+    for (const entry of fs.readdirSync(UPLOAD_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === activeGameId) continue;
+      if (entry.name !== "pending" && !/^game_[a-z0-9]+_[a-z0-9]+$/.test(entry.name)) continue;
+      try {
+        fs.rmSync(path.join(UPLOAD_DIR, entry.name), { recursive: true, force: true });
+      } catch (err) {
+        console.warn("[proofs] could not remove finished round uploads", err);
+      }
+    }
+  } catch (err) {
+    console.warn("[proofs] could not scan upload directory", err);
+  }
 }
 
 function lobbyPayload() {
@@ -761,6 +817,10 @@ function boot() {
 
   setInterval(gameTick, 1000);
   setInterval(stalePlayerTick, PLAYER_STALE_SWEEP_MS);
+  // A failed deletion (for example, a file still open during upload) is retried.
+  setInterval(cleanupProofPhotos, PLAYER_STALE_SWEEP_MS);
+  gameTick();
+  cleanupProofPhotos();
 
   server.listen(PORT, () => {
     console.log(`[hide-and-seek] listening on http://localhost:${PORT}`);

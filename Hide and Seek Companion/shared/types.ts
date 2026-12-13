@@ -53,6 +53,8 @@ export interface GameConfig {
   totalMinutes: number;
   categories: PoiCategory[];
   sameRouteForAll: boolean;
+  revealObjectivesTogether?: boolean;
+  seekerCompass?: boolean;
 }
 
 export interface PlayerPublic {
@@ -141,6 +143,14 @@ export interface ClaimPlayerPayload {
 
 export type AdminConfigPayload = Partial<GameConfig>;
 
+export interface RoutePreview {
+  id: string | null;
+  routes: Array<{
+    hiderName: string | null;
+    stops: Array<{ objective: Objective; distanceM: number; alternate: Objective | null }>;
+  }>;
+}
+
 export interface LobbyUpdatePayload {
   phase: GamePhase;
   roster: PlayerPublic[];
@@ -184,6 +194,8 @@ export interface SeekerRouteProgress {
   alternate: Objective | null;
   // Which of the stage's objectives the hider proved (route objective or alternate), once completed.
   completedObjectiveId: string | null;
+  // North-relative bearings from this stage's markers to the hidden primary objective.
+  nextObjectiveBearings?: { primary: number | null; alternate: number | null };
 }
 
 export interface SeekerRouteView {
@@ -195,6 +207,7 @@ export interface SeekerRouteView {
 
 export interface SeekerStatusPayload {
   routes: SeekerRouteView[];
+  seekerCompass: boolean;
   secondsRemaining: number;
   // See HiderStatusPayload.startedAt.
   startedAt: number | null;
@@ -227,5 +240,5 @@ export interface GameOverStats {
 export interface GameOverPayload {
   endReason: EndReason;
   stats: GameOverStats;
-  gallery: ProofRecord[];
+  gallery: Omit<ProofRecord, "photoUrl">[];
 }
